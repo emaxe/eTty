@@ -366,3 +366,15 @@ export function buildRemoteInitCommand({
   // (см. assertL0Safe выше), поэтому оборачиваем без дополнительного экранирования.
   return `exec /bin/sh -c '${inner}'`
 }
+
+// Resume an existing session without creating it, writing shell hooks, or
+// detaching other clients. The exact target prefix prevents partial matches.
+export function buildRemoteAttachCommand({ sessionName, socketName = SSH_SESSION_CONFIG.DEFAULT_SOCKET } = {}) {
+  if (!SSH_SESSION_CONFIG.SESSION_NAME_RE.test(sessionName || '') ||
+      (socketName && !SSH_SESSION_CONFIG.SESSION_NAME_RE.test(socketName))) {
+    throw new Error('Некорректное имя tmux-сессии или сокета')
+  }
+  const inner = 'exec tmux -u' + (socketName ? ' -L ' + socketName : '') + ' attach-session -t =' + sessionName
+  assertL0Safe(inner, 'tmux attach')
+  return "exec /bin/sh -c '" + inner + "'"
+}

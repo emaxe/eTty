@@ -1,16 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- REQ-19 (задача #29): TerminalForegroundService держит процесс живым, пока есть активное
-         SSH-соединение и приложение свёрнуто — без FGS Android агрессивно убивает background-
-         процессы. FOREGROUND_SERVICE_CONNECTED_DEVICE — обязательная декларация типа службы на
-         Android 14+ (API 34), без неё startForeground() с этим типом падает с
-         MissingForegroundServiceTypeException. POST_NOTIFICATIONS — без неё на Android 13+ (API 33)
-         нотификация службы не показывается, но сама служба продолжает работать (задокументированное
-         поведение) — рантайм-запрос разрешения не реализован (нет permission-плагина в зависимостях
-         проекта, см. `docs/plans/mob/plan.md`), поэтому на новых версиях Android пользователь не
-         увидит нотификацию, хотя защита от kill сработает. -->
+    <!-- Ongoing interactive SSH transport. This is not a Bluetooth/USB-device
+         service or a time-limited file synchronisation job. -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application
         android:label="eTty"
@@ -46,7 +39,11 @@
         <service
             android:name=".TerminalForegroundService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintain the user's active interactive SSH terminal while switching to another app; stops when the SSH view is closed." />
+        </service>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

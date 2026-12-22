@@ -17,6 +17,9 @@ import './styles/shell.css'
 import './styles/status-bar.css'
 import './styles/palette.css'
 import './styles/settings.css'
+import './styles/sessions.css'
+import { SessionsDialog } from './features/sessions/sessions-dialog.js'
+import { buildSessionRows } from './features/sessions/session-rows.js'
 import './components/base/context-menu/context-menu.css'
 import './components/base/button/button.css'
 import './components/base/modal/modal.css'
@@ -33,6 +36,7 @@ import { ProjectSearchDialog } from './project-search.js'
 import { NodeVersionDialog } from './node-version-dialog.js'
 import { ConfirmDialog } from './confirm-dialog.js'
 import { Icons } from './icons.js'
+import { hasOpenModal } from './components/base/modal/modal.js'
 import { ContextMenu } from './components/base/context-menu/context-menu.js'
 import { TERMINAL_CONFIG } from './core/config/terminal-config.js'
 import { APP_CONFIG } from './core/config/app-config.js'
@@ -780,7 +784,8 @@ async function init() {
    *   `forceNew` — «+ Новая сессия»: без `sessionName` это НЕ «подключись к дефолтной сессии»,
    *   а «создай новую со свободным именем».
    */
-  bus.on('ssh.connect', async ({ connectionId, persistence, sessionName, knownSessionNames, forceNew }) => {
+  const pendingSessionTabs = new Set()
+  bus.on('ssh.connect', async ({ connectionId, persistence, sessionName, knownSessionNames, forceNew, resumeOnly = false }) => {
     if (settingsPage.isVisible()) return
     const connection = sshPanel.getConnection(connectionId)
     if (!connection) return
@@ -790,32 +795,42 @@ async function init() {
     // иначе вторая «новая» сессия всегда упиралась бы в вкладку с базовым именем.
     const targetName = sessionName || (persistence === 'tmux' && !forceNew ? buildSessionNameBase(connectionId) : null)
     if (targetName) {
-      const already = tabBar.tabs.find(t => t.ssh?.connectionId === connectionId && t.ssh.sessionName === targetName && t.pid != null)
+      const already = tabBar.tabs.find(t => t.ssh?.connectionId === connectionId && t.ssh.sessionName === targetName && (t.pid != null || resumeOnly))
       if (already) {
+        if (resumeOnly && already.pid == null) already.ssh.resumeOnly = true
         tabBar.switchTo(tabBar.tabs.indexOf(already))
+        if (resumeOnly && already.pid == null) connectSshTab(already)
         return
       }
     }
-    const active = tabBar.getActive()
-    const cwd = active ? active.rootPath : startCwd
-    let tabData
+    const guard = targetName ? JSON.stringify([connectionId, targetName]) : null
+    if (guard && pendingSessionTabs.has(guard)) return
+    if (guard) pendingSessionTabs.add(guard)
     try {
-      tabData = await createTab(api, cwd, null, {
-        connectionId: connection.id,
-        label: connection.label,
-        persistence,
-        sessionName: sessionName || (persistence === 'tmux' ? pickNewTmuxSessionName(connectionId, knownSessionNames) : null)
-      })
-    } catch (e) {
-      console.error('[ssh.connect] Failed to create tab', e.message)
-      return
+      const active = tabBar.getActive()
+      const cwd = active ? active.rootPath : startCwd
+      let tabData
+      try {
+        tabData = await createTab(api, cwd, null, {
+          connectionId: connection.id,
+          label: connection.label,
+          resumeOnly,
+          persistence,
+          sessionName: sessionName || (persistence === 'tmux' ? pickNewTmuxSessionName(connectionId, knownSessionNames) : null)
+        })
+      } catch (e) {
+        console.error('[ssh.connect] Failed to create tab', e.message)
+        return
+      }
+      const tab = tabBar.addTab(tabData)
+      tab.isBusy = false
+      tab.activeAgentId = null
+      setupTabHandlers(tab)
+      tab.fitAddon.fit()
+      connectSshTab(tab)
+    } finally {
+      if (guard) pendingSessionTabs.delete(guard)
     }
-    const tab = tabBar.addTab(tabData)
-    tab.isBusy = false
-    tab.activeAgentId = null
-    setupTabHandlers(tab)
-    tab.fitAddon.fit()
-    connectSshTab(tab)
   })
 
   // Сессию переименовали из контекстного меню панели (ssh-panel.js) — если у неё есть открытая
@@ -1522,6 +1537,7 @@ async function init() {
     diagnostics.recordPtyData(pid, data.length)
     const tab = tabBar.tabs.find(t => t.pid === pid)
     if (!tab) return
+    tab.lastOutputAt = Date.now()
     if (tab._sshOverlay) {
       // Первый байт от PTY — скрываем прелоадер подключения (виден prompt пароля/yes-no от ssh)
       tab._sshOverlay.destroy()
@@ -1573,6 +1589,11 @@ async function init() {
 
         // Обрыв/перехват tmux-вкладки меняет число клиентов сессии — панель обновляет индикатор.
         if (tab._sshPersistent) bus.emit('ssh.session.activity', { connectionId: tab.ssh.connectionId })
+
+        if (tab.ssh.resumeOnly && exitCode !== 0) {
+          tab._sshOverlay.showError(tab.ssh.label, exitCode, () => connectSshTab(tab))
+          return
+        }
 
         // Персистентная сессия, перехваченная другим клиентом (`new-session -A -D` отцепляет
         // прежнего) — локальный ssh получает exitCode 0, а не разрыв. Существующий авто-реконнект
@@ -1989,7 +2010,7 @@ async function init() {
           rows: tab.term.rows || TERMINAL_CONFIG.DEFAULT_ROWS,
           cwd: tab.rootPath,
           tabId: tab.tabId,
-          ssh: { connectionId: connection.id, skipShellIntegration, sessionName: tab.ssh.sessionName, persistence: resolvedPersistence },
+          ssh: { connectionId: connection.id, skipShellIntegration, sessionName: tab.ssh.sessionName, persistence: resolvedPersistence, resumeOnly: tab.ssh.resumeOnly === true },
         })
       } catch (e) {
         result = { error: e.message }
@@ -2024,7 +2045,7 @@ async function init() {
       tab._sshTmuxInstallPending = false
       // Хуки отключены для этой попытки (авто-реконнект) либо для подключения целиком —
       // сразу включаем оптимистичный busy (Этап 1), не дожидаясь детект-таймаута.
-      tab._sshHooksMissing = skipShellIntegration || connection.injectShellIntegration === false
+      tab._sshHooksMissing = tab.ssh.resumeOnly || skipShellIntegration || connection.injectShellIntegration === false
       tabBar.syncStore()
       attachPidHandlers(tab)
 
@@ -2335,6 +2356,30 @@ async function init() {
     isBlocked: () => settingsPage.isVisible() || gitPanel.isVisible()
   })
 
+  const sessionsRailButton = document.getElementById('btn-rail-sessions')
+  const showSessions = () => {
+    if (!settingsPage.isVisible() && !gitPanel.isVisible() && !hasOpenModal()) bus.emit('sessions.open')
+  }
+  const sessionsDialog = new SessionsDialog({
+    api, eventBus: bus, getConnections: () => sshPanel.getConnections(),
+    getRows: discovered => buildSessionRows({
+      tabs: tabBar.tabs, active: tabBar.getActive(), connections: sshPanel.getConnections(), discovered,
+      agentLabels: Object.fromEntries([...SUPPORTED_AGENTS, ...(config.agents?.custom || [])].map(a => [a.id, a.label || a.id])),
+    }),
+  })
+  sessionsRailButton.addEventListener('click', showSessions)
+  const unsubscribeSessionResume = bus.on('sessions.resume', row => {
+    if (row.tabId) {
+      const tab = tabBar.tabs.find(t => t.tabId === row.tabId)
+      if (!tab) { showToast('Эта вкладка уже закрыта', 'error'); return }
+      tabBar.switchTo(tabBar.tabs.indexOf(tab))
+      if (tab.ssh && tab.pid == null && !tab._sshConnecting) connectSshTab(tab)
+      else tab.term.focus()
+    } else {
+      bus.emit('ssh.connect', { connectionId: row.connectionId, persistence: 'tmux', sessionName: row.sessionName, resumeOnly: true })
+    }
+  })
+
   // — Командная палитра: реестр команд приложения —
   const commandRegistry = new CommandRegistry()
   const overlayOpen = () => settingsPage.isVisible() || gitPanel.isVisible()
@@ -2342,6 +2387,7 @@ async function init() {
   const registerCommands = (commands) => commands.forEach(c => commandRegistry.register(c))
 
   registerCommands([
+    { id: 'view.sessions', group: 'Вкладки', title: 'Мои сессии', keywords: ['tmux', 'SSH', 'проекты', 'агенты'], when: () => !overlayOpen(), run: showSessions },
     { id: 'view.toggle-sidebar', group: 'Вид', title: 'Показать/скрыть файлы', keywords: ['дерево', 'боковая панель'], when: () => !overlayOpen(), run: toggleStore('ui.sidebarVisible') },
     { id: 'view.toggle-editor', group: 'Вид', title: 'Показать/скрыть редактор', hotkey: HOTKEYS.toggleEditor, when: () => !overlayOpen(), run: toggleStore('ui.editorVisible') },
     { id: 'view.toggle-ssh', group: 'Вид', title: 'Показать/скрыть SSH-подключения', when: () => !overlayOpen() && sshPanelPosition !== 'off', run: toggleStore('ui.sshPanelVisible') },
@@ -2655,6 +2701,9 @@ async function init() {
   function cleanupRenderer() {
     unwatchSystemScheme()
     activityRail.destroy()
+    sessionsRailButton.removeEventListener('click', showSessions)
+    unsubscribeSessionResume()
+    sessionsDialog.destroy()
     commandPalette.destroy()
     clearTimeout(resizeDebounceTimer)
     resizeDebounceTimer = null

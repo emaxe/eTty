@@ -1939,9 +1939,21 @@ export class SettingsPage {
       onClick: () => this._importBackup()
     })
 
+    const undoBtn = new Button({
+      variant: 'default',
+      label: 'Откатить импорт…',
+      onClick: () => this._undoBackup()
+    })
+    this._api.settingsBackupUndoInfo().then(result => {
+      undoBtn.element.disabled = !result?.snapshot
+      if (result?.snapshot?.date) undoBtn.element.title = 'Последний импорт: ' + new Date(result.snapshot.date).toLocaleString()
+    }).catch(() => { undoBtn.element.disabled = true })
+    undoBtn.element.disabled = true
+
     const rows = [
       { label: 'Экспорт настроек, тем и SSH-подключений в один файл', control: exportBtn.element },
-      { label: 'Импорт из файла резервной копии', control: importBtn.element }
+      { label: 'Импорт из файла резервной копии', control: importBtn.element },
+      { label: 'Восстановить настройки до последнего импорта', control: undoBtn.element }
     ]
     for (const { label, control } of rows) {
       const row = document.createElement('div')
@@ -1993,69 +2005,62 @@ export class SettingsPage {
     }
   }
 
-  /** Импорт: замена config.json и тем + upsert SSH-подключений, затем перезапуск приложения. */
   async _importBackup() {
     if (this._backupBusy) return
-    const picked = await this._api.settingsBackupPickImport()
-    if (picked?.canceled) return
-    if (!picked || picked.success === false) {
-      showToast(picked?.error || 'Не удалось прочитать файл', 'error')
-      return
-    }
-
-    let passphrase = ''
-    if (picked.encrypted) {
-      const value = await this._backupDialog.openPassphrase()
-      if (value == null) return
-      passphrase = value
-    }
-
-    const confirmed = await this._confirmDialog.open({
-      title: 'Импортировать настройки?',
-      message: 'Текущие настройки и темы будут заменены данными из файла. Копия текущих настроек ' +
-        'сохранится в папке резервных копий, приложение перезапустится.',
-      confirmText: 'Импортировать'
-    })
-    if (!confirmed) return
-
     this._backupBusy = true
     try {
-      // После импорта страница не должна сохранять свою копию конфига поверх файла
-      if (this._saveTimer) {
-        clearTimeout(this._saveTimer)
-        this._saveTimer = null
-      }
-
+      await this._flushSettings()
+      const picked = await this._api.settingsBackupPickImport()
+      if (picked?.canceled) return
+      if (!picked || picked.success === false) throw new Error(picked?.error || 'Не удалось прочитать файл')
+      let error = ''
       for (;;) {
-        const result = await this._api.settingsBackupImport({ path: picked.path, passphrase })
-        if (result?.success) {
-          await this._backupDialog.openResult({
-            message: this._importSummary(result),
-            warnings: result.warnings || []
-          })
-          this._api.appRelaunch()
-          return
-        }
-        if (result?.needPassphrase) {
-          const value = await this._backupDialog.openPassphrase(result.error || '')
-          if (value == null) return
-          passphrase = value
+        const passphrase = picked.encrypted ? await this._backupDialog.openPassphrase(error) : ''
+        if (passphrase == null) return
+        const preview = await this._api.settingsBackupPreview(passphrase)
+        if (picked.encrypted && preview?.retryPassphrase) {
+          error = preview.error || 'Неверная парольная фраза'
           continue
         }
-        showToast(result?.error || 'Не удалось импортировать настройки', 'error')
+        if (!preview?.success) throw new Error(preview?.error || 'Не удалось подготовить импорт')
+        if (!await this._backupDialog.openPreview(preview.summary)) return
+        const result = await this._api.settingsBackupImport(preview.token)
+        if (!result?.success) throw new Error(result?.error || 'Не удалось импортировать настройки')
+        await this._backupDialog.openResult({
+          message: `Импортировано: тем — ${result.themes}, SSH-подключений — ${result.connections}. После перезапуска импорт можно откатить в этом разделе.`,
+          warnings: result.warnings || []
+        })
+        this._api.appRelaunch()
         return
       }
+    } catch (error) {
+      showToast(error.message, 'error')
     } finally {
       this._backupBusy = false
     }
   }
 
-  _importSummary(result) {
-    const parts = [`тем: ${result.themes}`]
-    if (result.connections > 0) parts.push(`SSH-подключений: ${result.connections}`)
-    const backup = result.backupDir ? ` Копия прежних настроек: ${result.backupDir}.` : ''
-    return `Импортировано ${parts.join(', ')}.${backup} ` +
-      'Приложение перезапустится, чтобы применить настройки полностью.'
+  async _undoBackup() {
+    if (this._backupBusy) return
+    this._backupBusy = true
+    try {
+      const result = await this._api.settingsBackupUndoInfo()
+      if (!result?.success) throw new Error(result?.error || 'Не удалось открыть снимок')
+      if (!result.snapshot) { showToast('Нет импорта для отката', 'error'); return }
+      const ok = await this._confirmDialog.open({
+        title: 'Откатить последний импорт?',
+        message: 'Настройки и темы вернутся в состояние перед импортом.' +
+          (result.snapshot.ssh ? ' Также восстановятся SSH-профили и импортированные ключи.' : ' SSH-профили останутся без изменений.') +
+          ' Более поздние изменения в этих разделах не сохранятся. eTty перезапустится.',
+        confirmText: 'Откатить и перезапустить'
+      })
+      if (!ok) return
+      await this._flushSettings()
+      const undone = await this._api.settingsBackupUndo()
+      if (!undone?.success) throw new Error(undone?.error || 'Не удалось откатить импорт')
+      this._api.appRelaunch()
+    } catch (error) { showToast(error.message, 'error') }
+    finally { this._backupBusy = false }
   }
 
   /** Сохраняет config.json немедленно — экспорт читает файл с диска, а не состояние страницы. */

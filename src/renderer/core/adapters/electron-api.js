@@ -61,7 +61,10 @@ export class ElectronApiAdapter {
   settingsSave(config) { return this._api.settingsSave(config) }
   settingsBackupExport(opts) { return this._api.settingsBackupExport(opts) }
   settingsBackupPickImport() { return this._api.settingsBackupPickImport() }
-  settingsBackupImport(opts) { return this._api.settingsBackupImport(opts) }
+  settingsBackupImport(token) { return this._api.settingsBackupImport(token) }
+  settingsBackupPreview(passphrase) { return this._api.settingsBackupPreview(passphrase) }
+  settingsBackupUndoInfo() { return this._api.settingsBackupUndoInfo() }
+  settingsBackupUndo() { return this._api.settingsBackupUndo() }
   appRelaunch() { this._api.appRelaunch() }
 
   // — Tabs —

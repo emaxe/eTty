@@ -100,6 +100,26 @@ void main() {
     });
   });
 
+  test(
+    'черновик не видит доступного PTY до подключения и после закрытия',
+    () async {
+      final controller = TabController(
+        clientSource: clientSource,
+        connectionId: 'qa',
+        cols: 80,
+        rows: 24,
+        persistence: 'off',
+        hooksEnabled: false,
+      );
+      addTearDown(controller.dispose);
+      expect(controller.hasWritableSession, isFalse);
+      await controller.connect();
+      expect(controller.hasWritableSession, isTrue);
+      await controller.close();
+      expect(controller.hasWritableSession, isFalse);
+    },
+  );
+
   group('TabController — connect()', () {
     test('запускает канал с заданными cols/rows и переходит connecting -> connected', () async {
       final controller = TabController(
@@ -236,18 +256,24 @@ void main() {
       return (clipboard, utf8.decode(outputBytes));
     }
 
-    test('OSC 52 из вывода вызывает onClipboardWrite и не попадает в output', () async {
-      final b64 = base64.encode(utf8.encode('copy me'));
-      final (clipboard, output) = await run('a\x1b]52;c;$b64\x07b');
-      expect(clipboard, ['copy me']);
-      expect(output, 'ab');
-    });
+    test(
+      'OSC 52 из вывода вызывает onClipboardWrite и не попадает в output',
+      () async {
+        final b64 = base64.encode(utf8.encode('copy me'));
+        final (clipboard, output) = await run('a\x1b]52;c;$b64\x07b');
+        expect(clipboard, ['copy me']);
+        expect(output, 'ab');
+      },
+    );
 
-    test('OSC 52 с пустым payload очищает буфер (колбэк с пустой строкой)', () async {
-      final (clipboard, output) = await run('\x1b]52;c;\x07');
-      expect(clipboard, ['']);
-      expect(output, '');
-    });
+    test(
+      'OSC 52 с пустым payload очищает буфер (колбэк с пустой строкой)',
+      () async {
+        final (clipboard, output) = await run('\x1b]52;c;\x07');
+        expect(clipboard, ['']);
+        expect(output, '');
+      },
+    );
 
     test('OSC 52 с запросом чтения (?) колбэк не вызывает', () async {
       final (clipboard, _) = await run('\x1b]52;c;?\x07');
@@ -468,28 +494,31 @@ void main() {
       );
     });
 
-    test('со startDir команда содержит -c "\$d" и совпадает с эталоном', () async {
-      final controller = TabController(
-        clientSource: clientSource,
-        connectionId: 'c1',
-        cols: 80,
-        rows: 24,
-        sessionName: 's1',
-        startDir: dir,
-      );
-      await controller.connect();
-      await _settle();
-
-      expect(commands.single, contains(' -c "\$d"'));
-      expect(
-        commands.single,
-        RemoteShellHooks.buildRemoteInitCommand(
-          persistence: 'tmux',
+    test(
+      'со startDir команда содержит -c "\$d" и совпадает с эталоном',
+      () async {
+        final controller = TabController(
+          clientSource: clientSource,
+          connectionId: 'c1',
+          cols: 80,
+          rows: 24,
           sessionName: 's1',
           startDir: dir,
-        ),
-      );
-    });
+        );
+        await controller.connect();
+        await _settle();
+
+        expect(commands.single, contains(' -c "\$d"'));
+        expect(
+          commands.single,
+          RemoteShellHooks.buildRemoteInitCommand(
+            persistence: 'tmux',
+            sessionName: 's1',
+            startDir: dir,
+          ),
+        );
+      },
+    );
 
     test('авто-ретрай без хуков сохраняет startDir', () async {
       final firstDone = Completer<void>();
@@ -562,23 +591,26 @@ void main() {
       );
     });
 
-    test('persistence off со startDir игнорирует его (без исключения)', () async {
-      final controller = TabController(
-        clientSource: clientSource,
-        connectionId: 'c1',
-        cols: 80,
-        rows: 24,
-        persistence: 'off',
-        startDir: dir,
-      );
-      await controller.connect();
-      await _settle();
+    test(
+      'persistence off со startDir игнорирует его (без исключения)',
+      () async {
+        final controller = TabController(
+          clientSource: clientSource,
+          connectionId: 'c1',
+          cols: 80,
+          rows: 24,
+          persistence: 'off',
+          startDir: dir,
+        );
+        await controller.connect();
+        await _settle();
 
-      expect(
-        commands.single,
-        RemoteShellHooks.buildRemoteInitCommand(persistence: 'off'),
-      );
-    });
+        expect(
+          commands.single,
+          RemoteShellHooks.buildRemoteInitCommand(persistence: 'off'),
+        );
+      },
+    );
   });
 
   group('TabController — close()/dispose()', () {

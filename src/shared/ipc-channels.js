@@ -68,6 +68,9 @@ export const IPC_CHANNELS = Object.freeze({
   SETTINGS_BACKUP_EXPORT: 'settings:backup-export',
   SETTINGS_BACKUP_PICK_IMPORT: 'settings:backup-pick-import',
   SETTINGS_BACKUP_IMPORT: 'settings:backup-import',
+  SETTINGS_BACKUP_PREVIEW: 'settings:backup-preview',
+  SETTINGS_BACKUP_UNDO_INFO: 'settings:backup-undo-info',
+  SETTINGS_BACKUP_UNDO: 'settings:backup-undo',
 
   // Agents
   AGENTS_GET_STATUS: 'agents:get-status',

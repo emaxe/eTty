@@ -81,6 +81,8 @@ export class AppService {
     mainWindow.on('close', async (e) => {
       if (mainWindow._tabStateSaved) return
       e.preventDefault()
+      if (mainWindow._tabStateSaving) return
+      mainWindow._tabStateSaving = true
       try {
         await this._historyManager.mergeAllTabsToGlobal(this._ptyManager)
         const tabs = await mainWindow.webContents.executeJavaScript(
@@ -92,8 +94,10 @@ export class AppService {
       } catch (err) {
         log.error('tab-state: failed to save on close', err.message)
       }
-      mainWindow._tabStateSaved = true
-      mainWindow.close()
+      if (!mainWindow.isDestroyed()) {
+        mainWindow._tabStateSaved = true
+        mainWindow.close()
+      }
     })
   }
 

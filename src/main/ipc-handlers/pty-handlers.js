@@ -164,6 +164,7 @@ export function registerPtyHandlers(ipcMain, { ptyManager, historyManager, sshSt
         resolvedPath: shellPathResolver.getResolvedPath(),
         skipShellIntegration: !!options.ssh.skipShellIntegration,
         sessionName: options.ssh.sessionName || null,
+        resumeOnly: options.ssh.resumeOnly === true,
         persistence
       })
       let result

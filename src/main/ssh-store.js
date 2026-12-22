@@ -2,6 +2,7 @@ import { app, safeStorage } from 'electron'
 import { join } from 'path'
 import { readFile, writeFile, mkdir, access } from 'fs/promises'
 import log from 'electron-log'
+import { atomicWrite } from './backup/import-journal.js'
 import { SSH_SESSION_CONFIG } from '../shared/ssh-session-config.js'
 import {
   mapAuthTypeToPortable,
@@ -254,7 +255,7 @@ async function writeImportedPrivateKey(id, pem) {
   // id приходит из файла экспорта — не даём ему выйти за пределы imported-keys/
   const fileName = String(id).replace(/[^A-Za-z0-9._-]/g, '_')
   const filePath = join(dir, `${fileName}.pem`)
-  await writeFile(filePath, pem, { encoding: 'utf-8', mode: 0o600 })
+  await atomicWrite(filePath, pem)
   return filePath
 }
 

@@ -1,16 +1,17 @@
 {
   "name": "etty",
-  "version": "0.9.4",
+  "version": "0.9.6",
   "description": "Modern Electron terminal emulator with a file tree, code editor, Git integration and AI agents",
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
-    "dist": "node scripts/build-native.mjs --universal --strict && electron-builder --mac",
-    "dist:win": "electron-builder --win",
-    "dist:linux": "electron-builder --linux",
-    "postinstall": "electron-rebuild && node scripts/build-native.mjs",
-    "build:native": "node scripts/build-native.mjs"
+    "dist": "node scripts/package-desktop.mjs mac",
+    "dist:win": "node scripts/package-desktop.mjs win",
+    "dist:linux": "node scripts/package-desktop.mjs linux",
+    "postinstall": "install-electron && node scripts/rebuild-electron.mjs && node scripts/build-native.mjs",
+    "build:native": "node scripts/build-native.mjs",
+    "smoke:electron": "node scripts/smoke-electron.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.1",
@@ -45,9 +46,9 @@
     "simple-git": "^3.27.0"
   },
   "devDependencies": {
-    "electron": "^33.0.0",
+    "@electron/rebuild": "4.2.1",
+    "electron": "45.8.2",
     "electron-builder": "^26.8.1",
-    "electron-rebuild": "^3.2.0",
     "electron-vite": "^2.3.0",
     "node-gyp": "^11.5.0"
   },
@@ -68,49 +69,32 @@
       "icon": "build/icon.icns",
       "category": "public.app-category.developer-tools",
       "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "x64",
-            "arm64"
-          ]
-        }
+        "dmg"
       ],
       "hardenedRuntime": true,
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
-      "notarize": false
+      "notarize": false,
+      "minimumSystemVersion": "13.0"
     },
     "win": {
       "icon": "build/icon.ico",
       "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
+        "nsis"
       ]
     },
     "linux": {
       "icon": "build/icon.png",
       "target": [
-        {
-          "target": "AppImage",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "deb",
-          "arch": [
-            "x64"
-          ]
-        }
+        "AppImage",
+        "deb"
       ]
     },
     "asarUnpack": [
       "native/trackpad/dist/trackpad.node"
     ]
+  },
+  "engines": {
+    "node": ">=22.12.0"
   }
 }

@@ -1,7 +1,7 @@
 import fs from 'fs'
 import { buildChildEnv } from './env-utils.js'
 import path from 'path'
-import { buildRemoteInitCommand } from './ssh/remote-shell-hooks.js'
+import { buildRemoteInitCommand, buildRemoteAttachCommand } from './ssh/remote-shell-hooks.js'
 import { createControlSocket } from './ssh/ssh-control-channel.js'
 import { applyAskpassEnv } from './ssh/askpass.js'
 import { resolveSshPersistence } from '../shared/ssh-persistence.js'
@@ -65,7 +65,7 @@ export function findSshBinary(resolvedPath) {
  *   к сокету не влезает в лимит `sun_path` даже с фолбэком на `/tmp` (см. `createControlSocket`) —
  *   тогда вместо него заполняется `stdio` (параметры `SshStdioChannel`).
  */
-export function buildSshLaunch({ connection, resolvedPath, skipShellIntegration = false, sessionName = null, persistence = undefined }) {
+export function buildSshLaunch({ connection, resolvedPath, skipShellIntegration = false, sessionName = null, persistence = undefined, resumeOnly = false }) {
   const file = findSshBinary(resolvedPath)
   const port = connection.port || 22
   const target = `${connection.user}@${connection.host}`
@@ -115,7 +115,9 @@ export function buildSshLaunch({ connection, resolvedPath, skipShellIntegration 
   // персистентность).
   const resolvedPersistence = resolveSshPersistence({ persistence }, connection)
   const hooksWanted = connection.injectShellIntegration !== false && !skipShellIntegration
-  if (resolvedPersistence === 'tmux' || hooksWanted) {
+  if (resolvedPersistence === 'tmux' && resumeOnly) {
+    args.push(buildRemoteAttachCommand({ sessionName, socketName: connection.tmuxSocket ?? SSH_SESSION_CONFIG.DEFAULT_SOCKET }))
+  } else if (resolvedPersistence === 'tmux' || hooksWanted) {
     args.push(buildRemoteInitCommand({
       persistence: resolvedPersistence,
       sessionName: resolvedPersistence === 'tmux' ? sessionName : null,

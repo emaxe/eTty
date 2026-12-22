@@ -6,12 +6,12 @@
   <a href="https://github.com/emaxe/eTty/releases/latest"><img src="https://img.shields.io/github/v/release/emaxe/eTty?label=release" alt="Последний релиз" /></a>
   <a href="https://github.com/emaxe/eTty/releases"><img src="https://img.shields.io/github/downloads/emaxe/eTty/total" alt="Загрузки" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Платформы: macOS, Windows, Linux" />
-  <img src="https://img.shields.io/badge/Electron-33-47848F?logo=electron&logoColor=white" alt="Electron 33" />
+  <img src="https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white" alt="Electron 45" />
   <img src="https://img.shields.io/badge/mobile-Android%20%7C%20iOS%20%7C%20Flutter-02569A?logo=flutter&logoColor=white" alt="Мобильное приложение: Flutter, Dart" />
   <a href="https://github.com/emaxe/eTty/commits"><img src="https://img.shields.io/github/last-commit/emaxe/eTty" alt="Последний коммит" /></a>
   <a href="https://github.com/emaxe/eTty/actions/workflows/mobile.yml"><img src="https://github.com/emaxe/eTty/actions/workflows/mobile.yml/badge.svg" alt="CI мобильного приложения" /></a>
   <a href="https://github.com/emaxe/eTty/actions/workflows/release.yml"><img src="https://github.com/emaxe/eTty/actions/workflows/release.yml/badge.svg" alt="Релизная сборка" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-0.9.4-blue" alt="Changelog" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-0.9.6-blue" alt="Changelog" /></a>
 </p>
 
 Современный эмулятор терминала на базе Electron — дерево файлов, редактор кода, Git-интеграция и ИИ-агенты. Лёгкий, быстрый и функциональный.
@@ -73,6 +73,12 @@
 - **tmux не установлен?** — eTty определяет менеджер пакетов на сервере и предлагает ввести команду установки в терминал самой вкладки; без вашего подтверждения ничего не выполняется, пароль `sudo` вводите вы
 - **Настраиваемый сокет** — сокет tmux для каждого подключения (`-L`, по умолчанию `etty`; пустое значение — сокет сервера по умолчанию)
 - **Восстановление запущенного агента** — если в восстановленной tmux-вкладке всё ещё работает CLI-агент (claude, opencode и др.), его панель быстрых ответов возвращается благодаря определению агента по полному argv процесса (включая нативный Claude Code с номером версии); переключение вкладок повторно синхронизирует определение агента
+
+### Мои сессии
+
+Открывается кнопкой терминала на левой панели или из командной палитры. Здесь есть открытые вкладки и поиск по проекту, серверу и агенту. Выбери сервер и нажми «Найти сессии tmux», чтобы увидеть сессии с других клиентов. Подключение из этого экрана не создаёт новую сессию и не отключает другие клиенты. Неопознанный агент и неизвестный путь так и отображаются.
+
+Импорт настроек сначала показывает предпросмотр. В «Настройки → Резервная копия» доступен откат последнего импорта: он восстанавливает прежние данные и применяет их после перезапуска.
 
 ### История команд
 
@@ -237,7 +243,7 @@
 
 | Компонент | Технология |
 |-----------|-----------|
-| Desktop shell | Electron 33 |
+| Desktop shell | Electron 45 |
 | Сборка | electron-vite (на базе Vite) |
 | UI терминала | xterm.js 5.5 + Canvas/WebGL/DOM, Fit, WebLinks, Search addons |
 | PTY backend | node-pty 1.1 (нативный модуль) |
@@ -253,7 +259,8 @@
 
 ### Требования
 
-- **Node.js 18+**
+- **Node.js ≥ 22.12** (версия проекта в `.nvmrc`)
+- **macOS 13 Ventura или новее** для десктопной версии на Mac (Intel x64 и Apple Silicon arm64).
 - Тулчейн для сборки нативного модуля `node-pty` (пересобирается автоматически через `postinstall`):
   - **macOS**: Xcode Command Line Tools — `xcode-select --install`
   - **Windows**: Visual Studio Build Tools с компонентом «Desktop development with C++», плюс Python 3
@@ -291,7 +298,7 @@ export CSC_KEY_PASSWORD=...
 export APPLE_ID=you@example.com
 export APPLE_APP_SPECIFIC_PASSWORD=xxxx-xxxx-xxxx-xxxx
 export APPLE_TEAM_ID=XXXXXXXXXX
-npm run build && npm run dist
+npm run build && npm run dist -- -c.mac.notarize=true
 ```
 
 ### Проверка подписи
@@ -380,7 +387,7 @@ spctl -a -vvv -t install dist/mac-arm64/eTty.app
 
 ## Примечания
 
-- `node-pty` — **нативный модуль**. electron-builder пересобирает его автоматически через `npmRebuild: true`.
+- `node-pty` — **нативный модуль**. Скрипты `dist*` пересобирают его под ABI Electron и целевую архитектуру перед упаковкой.
 - `build/entitlements.mac.plist` содержит права macOS, необходимые для node-pty под hardened runtime (JIT, неподписанная память, валидация библиотек).
 - Автообновление — **заглушка** — только логирование, сервер обновлений ещё не настроен.
 - Оверлей настроек блокирует переключение вкладок, чтобы предотвратить утечку фокуса в скрытые терминалы.

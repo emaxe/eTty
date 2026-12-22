@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
@@ -21,6 +22,7 @@ import androidx.core.app.NotificationCompat
  */
 class TerminalForegroundService : Service() {
     companion object {
+        private const val TAG = "EttySSHService"
         private const val CHANNEL_ID = "etty_ssh_connection"
         private const val NOTIFICATION_ID = 1001
     }
@@ -28,7 +30,17 @@ class TerminalForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat()
+        try {
+            startForegroundCompat()
+        } catch (error: SecurityException) {
+            // Foreground work is optional for an open SSH view.
+            Log.w(TAG, "Foreground service not permitted; terminal remains usable", error)
+            stopSelf(startId)
+        } catch (error: IllegalStateException) {
+            // The app may have become invisible before the service was promoted.
+            Log.w(TAG, "Foreground service unavailable; terminal remains usable", error)
+            stopSelf(startId)
+        }
         return START_NOT_STICKY
     }
 
@@ -51,11 +63,11 @@ class TerminalForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)

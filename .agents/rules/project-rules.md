@@ -8,7 +8,7 @@
 
 ## Проект
 
-eTty — Electron-приложение-обёртка терминала. Stack: **Electron 33**, **electron-vite**, **xterm.js**, **node-pty**, **CodeMirror 6**, **simple-git**.
+eTty — Electron-приложение-обёртка терминала. Stack: **Electron 45**, **electron-vite**, **xterm.js**, **node-pty**, **CodeMirror 6**, **simple-git**.
 
 ## Структура директорий
 
@@ -440,10 +440,9 @@ mobile/                      — Flutter-приложение (iOS/Android): SSH
 ### node-pty (нативный модуль)
 
 `node-pty` должен быть пересобран под целевую версию Electron **перед упаковкой**.
-electron-builder делает это автоматически через `"npmRebuild": true` в секции `"build"` package.json.
-`electron-rebuild` в `postinstall` — для dev-режима, не трогать.
+Скрипт `scripts/package-desktop.mjs` собирает node-pty для каждой архитектуры отдельно перед упаковкой. `scripts/rebuild-electron.mjs` берёт ABI из установленного Electron, а не из справочника node-abi. Не вызывать electron-builder вместо `npm run dist` / `dist:win` / `dist:linux`: имена цели определяет обёртка.
 
-**Troubleshooting:** терминал не открывается (сессия PTY не создаётся) — пересобрать `node-pty` вручную: `npx electron-rebuild`.
+**Troubleshooting:** терминал не открывается (сессия PTY не создаётся) — пересобрать `node-pty` вручную: `node scripts/rebuild-electron.mjs`.
 
 ### Конфиг electron-builder
 
@@ -454,7 +453,7 @@ electron-builder делает это автоматически через `"npm
 - `mac.hardenedRuntime`: `true` — обязательно для нотаризации
 - `mac.entitlements` / `mac.entitlementsInherit`: `build/entitlements.mac.plist`
 - `mac.notarize`: `false` по умолчанию; задай объект `{ teamId: "..." }` для реальной нотаризации
-- `npmRebuild`: `true` — пересборка нативных модулей
+- `npmRebuild`: `true` по умолчанию; упаковщик отключает повторную пересборку после своей явной пересборки под нужный ABI
 
 ### Entitlements для node-pty (`build/entitlements.mac.plist`)
 
@@ -487,7 +486,7 @@ electron-builder делает это автоматически через `"npm
 - Не хранить credentials и ключи в репозитории
 - Конфиг electron-builder — только в `package.json`, не создавать `electron-builder.yml`
 - Entitlements — только в `build/`
-- Изменения в нативных модулях требуют `npm run postinstall` (electron-rebuild)
+- Изменения в нативных модулях требуют `npm run postinstall` (scripts/rebuild-electron.mjs)
 - Ветки по фичам: `feature/<slug>`, merge в `main`
 - Цвета — только семантические токены (`var(--surface)`, `var(--text-secondary)`, `var(--accent)`…), которые выводит `core/theme-tokens.js` из темы; размеры, радиусы, шрифты, слои — токены из `styles/tokens.css`. Хардкод цветов, `px` шрифтов/радиусов вне шкалы и произвольный `z-index` не допускаются
 - Выбранное состояние (вкладка, пункт рейла, раздел) отмечается линией акцента 2px, а не заливкой; акцент не используется для заливки хрома. Тени — только у парящих элементов (`--shadow-float`). Без градиентов, glow, uppercase-лейблов; моноширинный шрифт — только для кода и путей

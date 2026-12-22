@@ -18,14 +18,19 @@ Future<void> runQuickAction(
   required xterm.TerminalController controller,
   required void Function(String data) write,
   Future<void> Function()? onAttach,
+  bool Function()? canPaste,
 }) async {
   switch (action.kind) {
     case QuickActionKind.send:
       write(action.data);
     case QuickActionKind.paste:
-      await pasteFromClipboard(context, terminal: terminal);
+      await pasteFromClipboard(context, terminal: terminal, canPaste: canPaste);
     case QuickActionKind.copy:
-      await copySelectionToClipboard(context, terminal: terminal, controller: controller);
+      await copySelectionToClipboard(
+        context,
+        terminal: terminal,
+        controller: controller,
+      );
     case QuickActionKind.attach:
       await onAttach?.call();
   }

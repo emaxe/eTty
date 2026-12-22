@@ -6,12 +6,12 @@
   <a href="https://github.com/emaxe/eTty/releases/latest"><img src="https://img.shields.io/github/v/release/emaxe/eTty?label=release" alt="Latest release" /></a>
   <a href="https://github.com/emaxe/eTty/releases"><img src="https://img.shields.io/github/downloads/emaxe/eTty/total" alt="Downloads" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platforms: macOS, Windows, Linux" />
-  <img src="https://img.shields.io/badge/Electron-33-47848F?logo=electron&logoColor=white" alt="Electron 33" />
+  <img src="https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white" alt="Electron 45" />
   <img src="https://img.shields.io/badge/mobile-Android%20%7C%20iOS%20%7C%20Flutter-02569A?logo=flutter&logoColor=white" alt="Mobile app: Flutter, Dart (Android, iOS)" />
   <a href="https://github.com/emaxe/eTty/commits"><img src="https://img.shields.io/github/last-commit/emaxe/eTty" alt="Last commit" /></a>
   <a href="https://github.com/emaxe/eTty/actions/workflows/mobile.yml"><img src="https://github.com/emaxe/eTty/actions/workflows/mobile.yml/badge.svg" alt="Mobile CI" /></a>
   <a href="https://github.com/emaxe/eTty/actions/workflows/release.yml"><img src="https://github.com/emaxe/eTty/actions/workflows/release.yml/badge.svg" alt="Release build" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-0.9.4-blue" alt="Changelog" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-0.9.6-blue" alt="Changelog" /></a>
 </p>
 
 Modern terminal emulator built with Electron — file tree, code editor, Git integration and AI agents. Lightweight, fast, and feature-rich.
@@ -73,6 +73,12 @@ Modern terminal emulator built with Electron — file tree, code editor, Git int
 - **tmux not installed?** — eTty detects the server's package manager and offers to type the install command into the tab's own terminal; nothing runs without your confirmation, and any `sudo` password is entered by you
 - **Configurable socket** — per-connection tmux socket (`-L`, default `etty`; empty uses the server's default)
 - **Running agent restored** — a restored tmux tab whose session still has a CLI agent running (claude, opencode, …) brings back that agent's quick-reply panel by inspecting the full process command line (recognizing versioned native binaries like Claude Code); tab switching resyncs active agent detection
+
+### My Sessions
+
+Open with the terminal icon in the rail or via the command palette. Search current tabs by project, host or agent. Select a saved SSH host to discover its tmux sessions. Resume attaches only to an existing session without detaching other clients.
+
+Settings imports now show a preview first. In Settings → Backup, undo restores the last pre-import snapshot on restart, including SSH profiles and imported keys if the import touched them.
 
 ### Command History
 
@@ -237,7 +243,7 @@ Build and run instructions: [mobile/README.md](mobile/README.md).
 
 | Component | Technology |
 |-----------|-----------|
-| Desktop shell | Electron 33 |
+| Desktop shell | Electron 45 |
 | Build tooling | electron-vite (Vite-based) |
 | Terminal UI | xterm.js 5.5 + Canvas/WebGL/DOM, Fit, WebLinks, Search addons |
 | PTY backend | node-pty 1.1 (native module) |
@@ -253,7 +259,8 @@ Build and run instructions: [mobile/README.md](mobile/README.md).
 
 ### Prerequisites
 
-- **Node.js 18+**
+- **Node.js ≥ 22.12** (see `.nvmrc`)
+- **macOS 13 Ventura or later** for desktop on Mac (Intel x64 and Apple Silicon arm64).
 - Native module toolchain for `node-pty` (rebuilt automatically via `postinstall`):
   - **macOS**: Xcode Command Line Tools — `xcode-select --install`
   - **Windows**: Visual Studio Build Tools with the "Desktop development with C++" workload, plus Python 3
@@ -291,7 +298,7 @@ export CSC_KEY_PASSWORD=...
 export APPLE_ID=you@example.com
 export APPLE_APP_SPECIFIC_PASSWORD=xxxx-xxxx-xxxx-xxxx
 export APPLE_TEAM_ID=XXXXXXXXXX
-npm run build && npm run dist
+npm run build && npm run dist -- -c.mac.notarize=true
 ```
 
 ### Verify Signing
@@ -380,7 +387,7 @@ All user data is stored in `~/.config/eTty/` (Electron `userData`):
 
 ## Notes
 
-- `node-pty` is a **native module**. electron-builder rebuilds it automatically via `npmRebuild: true`.
+- `node-pty` is a **native module**. The `dist*` scripts rebuild it for Electron’s ABI and each target architecture before packaging.
 - `build/entitlements.mac.plist` contains macOS entitlements required for node-pty under hardened runtime (JIT, unsigned memory, library validation).
 - Auto-update is **stubbed** — logs only, no update server configured yet.
 - Settings overlay blocks tab switching to prevent focus leaking to hidden terminals.

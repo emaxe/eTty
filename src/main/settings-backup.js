@@ -1,20 +1,8 @@
-/**
- * Резервная копия всех настроек eTty (раздел «Резервная копия» в настройках).
- *
- * Собирает `config.json` (внешний вид, терминал, дерево, панель SSH, агенты с прокси, быстрые
- * ответы), пользовательские темы из `themes/*.json` и — по желанию — SSH-подключения в портативном
- * виде (тот же, что у `*.ettyx`). Формат/валидация — `backup/backup-format.js`, шифрование —
- * `ssh/ettyx-format.js`.
- *
- * Импорт заменяет конфиг целиком (с дозаполнением дефолтов), темы и SSH-подключения — upsert по
- * `id`: локальные записи, которых нет в файле, не удаляются. Перед записью текущие config.json и
- * themes/ копируются в `userData/eTty/backups/<timestamp>/`.
- *
- * Применение — только перезапуском приложения: часть настроек (prompt style, shell) читается при
- * создании вкладок, а живая страница настроек хранит свою копию конфига и перезаписала бы импорт.
- */
+// Backup preview, transactional import and one-step rollback for app settings.
 import { join } from 'path'
-import { readFile, writeFile, mkdir, cp, readdir } from 'fs/promises'
+import { readFile, mkdir, readdir } from 'fs/promises'
+import { isDeepStrictEqual } from 'node:util'
+import { atomicWrite, createImportJournal } from './backup/import-journal.js'
 import log from 'electron-log'
 import { CONFIG_DIR, loadConfig, writeConfigFile } from './config-loader.js'
 import { THEMES_DIR, readUserThemes, validateTheme } from './theme-loader.js'
@@ -29,12 +17,11 @@ import {
 
 const THEME_ID_RE = /^[A-Za-z0-9._-]+$/
 
-/** `20261115-103000` — имя каталога резервной копии перед импортом. */
-function timestamp(date = new Date()) {
-  const pad = (n) => String(n).padStart(2, '0')
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}` +
-    `-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
-}
+let journal
+const getJournal = () => journal ??= createImportJournal(CONFIG_DIR())
+export const recoverBackupImport = () => getJournal().recover()
+export const lastBackupImport = () => getJournal().last()
+export const undoBackupImport = () => getJournal().undo()
 
 /**
  * @param {{ includeConnections?: boolean, includePrivateKeys?: boolean }} [opts]
@@ -68,59 +55,58 @@ export function inspectBackupFile(contents) {
   return inspectBackup(contents)
 }
 
-/**
- * @param {{ path: string, passphrase?: string }} opts
- * @returns {Promise<{ backupDir: string, themes: number, connections: number, warnings: string[] }>}
- */
-export async function applyBackupFile({ path, passphrase = '' }) {
-  const contents = await readFile(path, 'utf-8')
-  const payload = parseBackup(contents, passphrase)
-  return applyBackupPayload(payload)
+function collectThemes(entries, warnings) {
+  const valid = new Map()
+  for (const theme of entries || []) {
+    const errors = validateTheme(theme, String(theme?.id || ''))
+    if (errors.length || !THEME_ID_RE.test(theme.id)) {
+      warnings.push('Пропущена некорректная тема: ' + String(theme?.name || theme?.id || 'без имени'))
+      continue
+    }
+    valid.set(theme.id, theme)
+  }
+  return valid
 }
 
-/**
- * @param {object} payload — провалидированный payload (см. `parseBackup`)
- * @returns {Promise<{ backupDir: string, themes: number, connections: number, warnings: string[] }>}
- */
-export async function applyBackupPayload(payload) {
-  const backupDir = await backupCurrentSettings()
-
+export async function prepareBackupFile({ path, passphrase = '' }) {
+  const payload = parseBackup(await readFile(path, 'utf8'), passphrase)
   const warnings = []
-  const configWarnings = []
-  const config = mergeConfigWithDefaults(payload.config, configWarnings)
-  // «Missing field» — ожидаемо (недостающие поля добираются дефолтами), в итог не выносим
-  warnings.push(...configWarnings.filter((warning) => !warning.startsWith('Missing field')))
-  await writeConfigFile(config)
-
-  const themes = []
-  await mkdir(THEMES_DIR(), { recursive: true })
-  // upsert по id, а не по имени файла: у пользовательской темы файл может называться иначе
-  const existingThemeFiles = await readThemeFileNames()
-  for (const theme of payload.themes || []) {
-    const errors = validateTheme(theme, String(theme?.id || ''))
-    if (errors.length > 0) {
-      warnings.push(`Тема «${theme?.name || theme?.id || '?'}» пропущена: ${errors.join('; ')}`)
-      continue
+  const config = mergeConfigWithDefaults(payload.config, warnings)
+  const themes = collectThemes(payload.themes, warnings)
+  const existingThemes = await readThemeFileNames()
+  const readJson = async path => {
+    try { return JSON.parse(await readFile(path, 'utf8')) } catch (e) {
+      if (e.code === 'ENOENT' || e instanceof SyntaxError) return {}
+      throw e
     }
-    // id попадает в имя файла — не даём выйти за пределы themes/
-    if (!THEME_ID_RE.test(theme.id)) {
-      warnings.push(`Тема «${theme.name}» пропущена: недопустимый id «${theme.id}»`)
-      continue
+  }
+  const previous = await readJson(join(CONFIG_DIR(), 'config.json'))
+  const records = [...new Map((payload.connections || []).map(record => [record.id, record])).values()]
+  const existingConnections = records.length ? (await readJson(join(CONFIG_DIR(), 'ssh-connections.json')))?.connections : null
+  const ids = new Set((Array.isArray(existingConnections) ? existingConnections : []).map(r => r?.id))
+  const summary = {
+    sections: Object.keys(config).filter(key => key !== 'version' && !isDeepStrictEqual(config[key], previous?.[key])),
+    themes: { add: [...themes.keys()].filter(key => !existingThemes.has(key)).length, total: themes.size },
+    ssh: { add: records.filter(r => !ids.has(r.id)).length, total: records.length },
+    keys: records.filter(r => r.authType === 'privateKey' && !!r.secrets?.privateKeyPem).length,
+    warnings: warnings.filter(warning => !warning.startsWith('Missing field')),
+  }
+  return { plan: { config, themes, records, warnings: summary.warnings }, summary }
+}
+
+export async function applyBackupPlan({ config, themes, records, warnings }) {
+  return getJournal().run(records.length > 0, async () => {
+    await writeConfigFile(config)
+    if (themes.size) await mkdir(THEMES_DIR(), { recursive: true })
+    const existing = await readThemeFileNames()
+    for (const theme of themes.values()) {
+      const fileName = existing.get(theme.id) || theme.id + '.json'
+      await atomicWrite(join(THEMES_DIR(), fileName), JSON.stringify(theme, null, 2))
     }
-    const fileName = existingThemeFiles.get(theme.id) || `${theme.id}.json`
-    await writeFile(join(THEMES_DIR(), fileName), JSON.stringify(theme, null, 2), 'utf-8')
-    themes.push(theme.id)
-  }
-
-  let connections = 0
-  if (Array.isArray(payload.connections) && payload.connections.length > 0) {
-    const merged = await mergePortableConnections(payload.connections)
-    connections = merged.imported
-    warnings.push(...merged.warnings)
-  }
-
-  log.info(`settings-backup: applied (themes=${themes.length}, connections=${connections}, backup=${backupDir})`)
-  return { backupDir, themes: themes.length, connections, warnings }
+    const merged = records.length ? await mergePortableConnections(records) : { imported: 0, warnings: [] }
+    log.info('settings-backup: import applied')
+    return { themes: themes.size, connections: merged.imported, warnings: [...warnings, ...merged.warnings] }
+  })
 }
 
 /**
@@ -146,23 +132,4 @@ async function readThemeFileNames() {
     }
   }
   return byId
-}
-
-/** Копия текущих config.json и themes/ — откат вручную, если импорт не понравился. */
-async function backupCurrentSettings() {
-  const dir = join(CONFIG_DIR(), 'backups', timestamp())
-  await mkdir(dir, { recursive: true })
-
-  try {
-    await cp(join(CONFIG_DIR(), 'config.json'), join(dir, 'config.json'))
-  } catch (e) {
-    if (e.code !== 'ENOENT') throw e
-  }
-  try {
-    await cp(THEMES_DIR(), join(dir, 'themes'), { recursive: true })
-  } catch (e) {
-    if (e.code !== 'ENOENT') throw e
-  }
-
-  return dir
 }

@@ -24,12 +24,18 @@ import 'package:mobile/domain/quick_commands.dart';
 import 'package:mobile/domain/tab_controller.dart' as domain;
 import 'package:mobile/platform/foreground_service.dart';
 import 'package:mobile/platform/system_clipboard.dart';
+import 'package:mobile/domain/tmux_history.dart';
 import 'package:mobile/domain/tmux_sessions.dart';
 import 'package:mobile/transport/exec_channel.dart';
 import 'package:mobile/transport/ssh_connection.dart';
 import 'package:mobile/ui/connections/tmux_sessions_sheet.dart';
 import 'package:mobile/ui/files/remote_file_tree_screen.dart';
+import 'package:mobile/ui/terminal/clipboard_actions.dart';
+import 'package:mobile/ui/terminal/terminal_draft.dart';
+import 'package:mobile/ui/terminal/terminal_history.dart';
+import 'package:mobile/ui/terminal/tmux_history_page.dart';
 import 'package:mobile/ui/terminal/floating_quick_button.dart';
+import 'package:mobile/ui/terminal/terminal_tools_bar.dart';
 import 'package:mobile/ui/terminal/input_handler.dart';
 import 'package:mobile/ui/terminal/key_bar.dart';
 import 'package:mobile/ui/terminal/quick_action_runner.dart';
@@ -44,6 +50,23 @@ import 'package:mobile/ui/terminal/tab_strip.dart';
 /// опора на историю tmux (`history-limit`), не на локальный буфер xterm.
 const String _clearBufferSeq = '\x1b[H\x1b[2J\x1b[3J';
 
+/// Вставка, даже одиночного символа, не должна превращаться в Ctrl/Alt-команду.
+class _MobileTerminal extends xterm.Terminal {
+  _MobileTerminal() : super(maxLines: 5000);
+
+  bool sendingPaste = false;
+
+  @override
+  void paste(String text) {
+    sendingPaste = true;
+    try {
+      super.paste(text);
+    } finally {
+      sendingPaste = false;
+    }
+  }
+}
+
 /// Одна вкладка терминала — `TabController` (домен, жизненный цикл SSH-канала) + `xterm.Terminal`
 /// (модель отображения) + подписки, связывающие их в обе стороны. Живёт, пока вкладка открыта;
 /// [dispose] закрывает канал вкладки, но НЕ трогает общее [SshConnection] (у него могут быть
@@ -53,15 +76,18 @@ const String _clearBufferSeq = '\x1b[H\x1b[2J\x1b[3J';
 /// detach/reattach/ресинк, о которых знает только domain-слой, в конкретные действия над
 /// `TabController` и `xterm.Terminal`.
 class _TerminalTab implements LifecycleTab {
-  _TerminalTab({required this.controller})
-    : terminal = xterm.Terminal(maxLines: 5000) {
+  _TerminalTab({required this.controller}) : terminal = _MobileTerminal() {
     // sticky.intercept() — единственный путь применить залипающий Ctrl/Alt (REQ-16) к вводу с
     // софт-клавиатуры, см. докстринг StickyModifierController.
     terminal.onOutput = (data) => controller.write(
-      Uint8List.fromList(utf8.encode(sticky.intercept(data))),
+      Uint8List.fromList(
+        utf8.encode(terminal.sendingPaste ? data : sticky.intercept(data)),
+      ),
     );
-    terminal.onResize = (cols, rows, pixelWidth, pixelHeight) =>
-        controller.resize(cols, rows);
+    terminal.onResize = (cols, rows, pixelWidth, pixelHeight) {
+      controller.resize(cols, rows);
+      history.handleViewportResize();
+    };
     _outputSub = controller.output
         .cast<List<int>>()
         .transform(const Utf8Decoder(allowMalformed: true))
@@ -72,7 +98,7 @@ class _TerminalTab implements LifecycleTab {
   }
 
   final domain.TabController controller;
-  final xterm.Terminal terminal;
+  final _MobileTerminal terminal;
   final StickyModifierController sticky = StickyModifierController();
   final ScrollController scrollController = ScrollController();
   final xterm.TerminalController terminalController =
@@ -81,6 +107,15 @@ class _TerminalTab implements LifecycleTab {
       GlobalKey<xterm.TerminalViewState>();
   final ValueNotifier<domain.TabConnectionStatus> statusNotifier =
       ValueNotifier(domain.TabConnectionStatus.connecting);
+
+  final TextEditingController draft = TextEditingController();
+  late final TerminalHistoryController history = TerminalHistoryController(
+    terminal: terminal,
+    terminalController: terminalController,
+    scrollController: scrollController,
+    viewKey: viewKey,
+    isTmux: isTmux,
+  );
 
   StreamSubscription<String>? _outputSub;
   StreamSubscription<domain.TabStatusEvent>? _statusSub;
@@ -120,6 +155,8 @@ class _TerminalTab implements LifecycleTab {
     _statusSub?.cancel();
     controller.dispose();
     statusNotifier.dispose();
+    draft.dispose();
+    history.dispose();
     sticky.dispose();
     scrollController.dispose();
     terminalController.dispose();
@@ -312,6 +349,29 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     );
   }
 
+  Future<void> _openTmuxHistory(_TerminalTab tab) async {
+    final connection = _connection;
+    final session = tab.sessionName;
+    if (connection == null ||
+        session == null ||
+        tab.statusNotifier.value != domain.TabConnectionStatus.connected) {
+      showTerminalMessage(
+        context,
+        'Переподключитесь, чтобы открыть историю tmux',
+      );
+      return;
+    }
+    final service = TmuxHistoryService(
+      exec: ExecChannel(clientSource: connection),
+      socket: widget.profile.tmuxSocket,
+    );
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => TmuxHistoryPage(load: () => service.capture(session)),
+      ),
+    );
+  }
+
   Future<void> _openFiles() async {
     final path = await Navigator.of(context).push<String>(
       MaterialPageRoute(
@@ -399,9 +459,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   void _closeTab(int index) {
     final tab = _tabs[index];
     _lifecycleController?.unregister(tab);
+    tab.viewKey.currentState?.closeKeyboard();
     tab.dispose();
     setState(() {
       _tabs.removeAt(index);
+      if (index < _activeIndex) _activeIndex--;
       if (_activeIndex >= _tabs.length) {
         _activeIndex = _tabs.length - 1;
       }
@@ -423,6 +485,10 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   }
 
   void _handleBack() {
+    if (_tabs.isNotEmpty && _tabs[_activeIndex].history.isSearchOpen) {
+      _tabs[_activeIndex].history.closeSearch();
+      return;
+    }
     widget.onBack();
   }
 
@@ -436,7 +502,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     if (_connecting) {
       return Scaffold(
         appBar: AppBar(
-          title: Text(widget.profile.label),
+          title: Text(widget.profile.label, overflow: TextOverflow.ellipsis),
           leading: BackButton(onPressed: _handleBack),
         ),
         body: const Center(child: CircularProgressIndicator()),
@@ -446,7 +512,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     if (_connectError != null) {
       return Scaffold(
         appBar: AppBar(
-          title: Text(widget.profile.label),
+          title: Text(widget.profile.label, overflow: TextOverflow.ellipsis),
           leading: BackButton(onPressed: _handleBack),
         ),
         body: Center(
@@ -487,7 +553,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.profile.label),
+        title: Text(widget.profile.label, overflow: TextOverflow.ellipsis),
         leading: BackButton(onPressed: _handleBack),
         actions: [
           if (widget.profile.persistence == 'tmux' && _connection != null)
@@ -555,6 +621,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                               .read(floatingButtonProvider.notifier)
                               .save(next),
                           isActive: i == _activeIndex,
+                          onOpenTmuxHistory: tab.isTmux
+                              ? () => _openTmuxHistory(tab)
+                              : null,
                         ),
                     ],
                   ),
@@ -580,6 +649,7 @@ class _TerminalTabView extends StatefulWidget {
     required this.floating,
     required this.onFloatingChanged,
     required this.isActive,
+    this.onOpenTmuxHistory,
   });
 
   final _TerminalTab tab;
@@ -593,6 +663,7 @@ class _TerminalTabView extends StatefulWidget {
 
   /// Вкладка видима: панель у невидимой вкладки закрывается (REQ-20).
   final bool isActive;
+  final VoidCallback? onOpenTmuxHistory;
 
   @override
   State<_TerminalTabView> createState() => _TerminalTabViewState();
@@ -600,6 +671,12 @@ class _TerminalTabView extends StatefulWidget {
 
 class _TerminalTabViewState extends State<_TerminalTabView> {
   bool _panelOpen = false;
+  TerminalScrollMode _scrollMode = TerminalScrollMode.automatic;
+  bool get _canPaste =>
+      mounted &&
+      widget.isActive &&
+      widget.tab.controller.hasWritableSession &&
+      widget.tab.statusNotifier.value == domain.TabConnectionStatus.connected;
 
   @override
   void initState() {
@@ -615,7 +692,10 @@ class _TerminalTabViewState extends State<_TerminalTabView> {
       widget.tab.statusNotifier.addListener(_onStatusChanged);
       _panelOpen = false;
     }
-    if (!widget.isActive) _panelOpen = false;
+    if (!widget.isActive) {
+      _panelOpen = false;
+      if (oldWidget.isActive) widget.tab.viewKey.currentState?.closeKeyboard();
+    }
   }
 
   @override
@@ -628,7 +708,8 @@ class _TerminalTabViewState extends State<_TerminalTabView> {
   /// хотя пользователь её не открывал (REQ-18).
   void _onStatusChanged() {
     if (!_panelOpen) return;
-    if (widget.tab.statusNotifier.value == domain.TabConnectionStatus.connected) {
+    if (widget.tab.statusNotifier.value ==
+        domain.TabConnectionStatus.connected) {
       return;
     }
     setState(() => _panelOpen = false);
@@ -656,8 +737,35 @@ class _TerminalTabViewState extends State<_TerminalTabView> {
         controller: widget.tab.terminalController,
         write: widget.tab.sendRaw,
         onAttach: widget.onAttach,
+        canPaste: () => _canPaste,
       ),
     );
+  }
+
+  void _openDraft() {
+    final tab = widget.tab;
+    _closePanel();
+    tab.viewKey.currentState?.closeKeyboard();
+    unawaited(
+      showTerminalDraft(
+        context,
+        draft: tab.draft,
+        isDraftAvailable: () => mounted,
+        terminal: tab.terminal,
+        canInsert: () =>
+            _canPaste &&
+            identical(tab, widget.tab) &&
+            (WidgetsBinding.instance.lifecycleState == null ||
+                WidgetsBinding.instance.lifecycleState ==
+                    AppLifecycleState.resumed),
+      ),
+    );
+  }
+
+  void _toggleSearch() {
+    _closePanel();
+    widget.tab.viewKey.currentState?.closeKeyboard();
+    widget.tab.history.toggleSearch();
   }
 
   @override
@@ -665,25 +773,88 @@ class _TerminalTabViewState extends State<_TerminalTabView> {
     // Панель модификаторов (REQ-16) видна, только пока открыта софт-клавиатура — так же, как
     // сама клавиатура, она не нужна, пока пользователь не набирает текст.
     final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
-    return PopScope(
-      // Системная «назад» сначала закрывает панель (REQ-20). На невидимой вкладке панели нет,
-      // поэтому её PopScope не мешает выходу с экрана.
-      canPop: !_panelOpen,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _closePanel();
-      },
+    final history = widget.tab.history;
+    return ListenableBuilder(
+      listenable: history,
+      builder: (_, child) => PopScope(
+        canPop: !widget.isActive || (!_panelOpen && !history.isSearchOpen),
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop || !widget.isActive) return;
+          if (_panelOpen) {
+            _closePanel();
+          } else if (history.isSearchOpen) {
+            history.closeSearch();
+          }
+        },
+        child: child!,
+      ),
       child: Column(
         children: [
-          Expanded(child: _terminalStack(context)),
-          if (keyboardVisible) ...[
-            KeyBar(sticky: widget.tab.sticky, onSend: widget.tab.sendRaw),
-          ],
+          ExcludeFocus(
+            excluding: !widget.isActive,
+            child: TerminalHistorySearchBar(
+              controller: history,
+              onOpenTmuxHistory: widget.onOpenTmuxHistory,
+            ),
+          ),
+          Expanded(
+            child: ListenableBuilder(
+              listenable: history,
+              builder: (context, _) => _terminalStack(
+                context,
+                reviewingOutput: history.isSearchOpen,
+              ),
+            ),
+          ),
+          ValueListenableBuilder<domain.TabConnectionStatus>(
+            valueListenable: widget.tab.statusNotifier,
+            builder: (context, status, _) => SafeArea(
+              top: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TerminalToolsBar(
+                    controller: widget.tab.terminalController,
+                    onSearch: _toggleSearch,
+                    onDraft: _openDraft,
+                    draft: widget.tab.draft,
+                    mode: _scrollMode,
+                    onModeChanged: (mode) => setState(() => _scrollMode = mode),
+                    onPaste: status == domain.TabConnectionStatus.connected
+                        ? () => pasteFromClipboard(
+                            context,
+                            terminal: widget.tab.terminal,
+                            canPaste: () => _canPaste,
+                          )
+                        : null,
+                    onCopy: () => copySelectionToClipboard(
+                      context,
+                      terminal: widget.tab.terminal,
+                      controller: widget.tab.terminalController,
+                    ),
+                  ),
+                  if (keyboardVisible &&
+                      widget.isActive &&
+                      status == domain.TabConnectionStatus.connected)
+                    ListenableBuilder(
+                      listenable: history,
+                      builder: (_, _) => history.isSearchOpen
+                          ? const SizedBox.shrink()
+                          : KeyBar(
+                              sticky: widget.tab.sticky,
+                              onSend: widget.tab.sendRaw,
+                            ),
+                    ),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _terminalStack(BuildContext context) {
+  Widget _terminalStack(BuildContext context, {required bool reviewingOutput}) {
     // `fit: expand` обязателен: в `connected` оверлей — непозиционированный `SizedBox.shrink()`, и
     // без него loose-`Stack` внутри `Column` схлопывается до нулевой ширины → xterm считает 1
     // колонку и шлёт серверу PTY-размер 1 колонка (текст «по символу на строку»).
@@ -691,18 +862,22 @@ class _TerminalTabViewState extends State<_TerminalTabView> {
       fit: StackFit.expand,
       children: [
         Positioned.fill(
-          child: xterm.TerminalView(
-            widget.tab.terminal,
-            key: widget.tab.viewKey,
-            controller: widget.tab.terminalController,
-            theme: widget.theme,
-            autofocus: true,
-            // `visiblePassword`: Gboard не держит слово в composing — символы уходят на сервер сразу,
-            // курсор двигается при наборе (как в Termux/ConnectBot).
-            keyboardType: TextInputType.visiblePassword,
-            deleteDetection: true,
-            keyboardAppearance: widget.brightness,
-            scrollController: widget.tab.scrollController,
+          child: ExcludeFocus(
+            excluding: !widget.isActive || reviewingOutput,
+            child: xterm.TerminalView(
+              widget.tab.terminal,
+              key: widget.tab.viewKey,
+              controller: widget.tab.terminalController,
+              theme: widget.theme,
+              autofocus: false,
+              autoResize: widget.isActive,
+              // `visiblePassword`: Gboard не держит слово в composing — символы уходят на сервер сразу,
+              // курсор двигается при наборе (как в Termux/ConnectBot).
+              keyboardType: TextInputType.visiblePassword,
+              deleteDetection: true,
+              keyboardAppearance: widget.brightness,
+              scrollController: widget.tab.scrollController,
+            ),
           ),
         ),
         // Все касания принимает наш слой: встроенные жесты TerminalView конфликтуют друг с другом.
@@ -714,12 +889,22 @@ class _TerminalTabViewState extends State<_TerminalTabView> {
             scrollController: widget.tab.scrollController,
             isTmux: widget.tab.isTmux,
             write: widget.tab.sendRaw,
+            writeBytes: widget.tab.controller.write,
             quickActions: widget.quickActions,
             commandGroups: widget.commandGroups,
             onAttach: widget.onAttach,
             panelOpen: _panelOpen,
+            reviewingOutput: reviewingOutput,
+            scrollMode: _scrollMode,
+            canPaste: () => _canPaste,
           ),
         ),
+        if (widget.isActive)
+          Positioned(
+            bottom: 8,
+            left: 8,
+            child: TerminalHistoryLiveButton(controller: widget.tab.history),
+          ),
         // Плавающая кнопка и панель — только при живом канале: при `detached`/`error` слать некуда,
         // а при `connecting` их закрывает оверлей статуса (REQ-18). Оверлей статуса остаётся
         // верхним слоем, поэтому его `onReconnect` всегда доступен.
@@ -727,6 +912,7 @@ class _TerminalTabViewState extends State<_TerminalTabView> {
           valueListenable: widget.tab.statusNotifier,
           builder: (context, status, _) {
             if (!widget.floating.enabled ||
+                reviewingOutput ||
                 status != domain.TabConnectionStatus.connected) {
               return const SizedBox.shrink();
             }

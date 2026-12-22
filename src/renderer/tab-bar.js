@@ -318,7 +318,7 @@ export class TabBar {
         rootPath: t.rootPath,
         isActive: i === this.activeIndex,
         tabId: t.tabId,
-        ssh: t.ssh ? { connectionId: t.ssh.connectionId, label: t.ssh.label, sessionName: t.ssh.sessionName, persistence: t.ssh.persistence } : undefined,
+        ssh: t.ssh ? { connectionId: t.ssh.connectionId, label: t.ssh.label, sessionName: t.ssh.sessionName, persistence: t.ssh.persistence, resumeOnly: t.ssh.resumeOnly || undefined } : undefined,
         // Последний известный удалённый cwd — при восстановлении пытаемся открыть именно его,
         // а не заново $HOME (см. index.js: restore + connectSshTab)
         remoteCwd: t.ssh ? (t.remoteCwd || undefined) : undefined,

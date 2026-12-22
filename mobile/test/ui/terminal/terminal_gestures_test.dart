@@ -135,7 +135,8 @@ void main() {
       log = [];
       now = Duration.zero;
       g = TerminalGestureInterpreter(
-        onThreeFingerTap: (p) => log.add('three ${p.dx.round()},${p.dy.round()}'),
+        onThreeFingerTap: (p) =>
+            log.add('three ${p.dx.round()},${p.dy.round()}'),
         onTwoFingerDoubleTap: (p) => log.add('double'),
         onSwipe: (d) => log.add('swipe ${d.name}'),
         timerFactory: (d, cb) => _FakeTimer(cb),
@@ -164,7 +165,9 @@ void main() {
 
     test('долгое удержание тремя пальцами — не тап', () {
       threeDown();
-      now += Duration(milliseconds: TerminalGestureConfig.threeFingerTapMaxMs + 50);
+      now += Duration(
+        milliseconds: TerminalGestureConfig.threeFingerTapMaxMs + 50,
+      );
       threeUp();
       expect(log, isEmpty);
     });
@@ -222,14 +225,19 @@ void main() {
       log = [];
       now = Duration.zero;
       g = TerminalGestureInterpreter(
-        onTwoFingerDoubleTap: (p) => log.add('double ${p.dx.round()},${p.dy.round()}'),
+        onTwoFingerDoubleTap: (p) =>
+            log.add('double ${p.dx.round()},${p.dy.round()}'),
         onSwipe: (d) => log.add('swipe ${d.name}'),
         timerFactory: (d, cb) => _FakeTimer(cb),
         clock: () => now,
       );
     });
 
-    void tap({Offset at = const Offset(100, 100), int holdMs = 50, Offset move = Offset.zero}) {
+    void tap({
+      Offset at = const Offset(100, 100),
+      int holdMs = 50,
+      Offset move = Offset.zero,
+    }) {
       g.pointerDown(1, at - const Offset(20, 0));
       g.pointerDown(2, at + const Offset(20, 0));
       if (move != Offset.zero) {
@@ -260,7 +268,9 @@ void main() {
 
     test('вторая пара слишком поздно — не двойной', () {
       tap();
-      now += Duration(milliseconds: TerminalGestureConfig.doubleTapWindowMs + 100);
+      now += Duration(
+        milliseconds: TerminalGestureConfig.doubleTapWindowMs + 100,
+      );
       tap();
       expect(log, isEmpty);
     });
@@ -311,16 +321,16 @@ void main() {
       clipboardWrites = [];
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        switch (call.method) {
-          case 'Clipboard.getData':
-            return clipboardText == null ? null : {'text': clipboardText};
-          case 'Clipboard.setData':
-            if (clipboardWriteFails) throw PlatformException(code: 'boom');
-            clipboardWrites.add((call.arguments as Map)['text'] as String);
+            switch (call.method) {
+              case 'Clipboard.getData':
+                return clipboardText == null ? null : {'text': clipboardText};
+              case 'Clipboard.setData':
+                if (clipboardWriteFails) throw PlatformException(code: 'boom');
+                clipboardWrites.add((call.arguments as Map)['text'] as String);
+                return null;
+            }
             return null;
-        }
-        return null;
-      });
+          });
     }
 
     setUp(mockClipboard);
@@ -334,6 +344,8 @@ void main() {
       required bool isTmux,
       List<QuickCommandGroup> groups = const [],
       Future<void> Function()? onAttach,
+      TerminalScrollMode scrollMode = TerminalScrollMode.automatic,
+      bool reviewingOutput = false,
     }) async {
       out = [];
       raw = [];
@@ -361,8 +373,11 @@ void main() {
                   scrollController: scroll,
                   isTmux: isTmux,
                   write: raw.add,
+                  writeBytes: (bytes) => raw.add(String.fromCharCodes(bytes)),
                   commandGroups: groups,
                   onAttach: onAttach,
+                  scrollMode: scrollMode,
+                  reviewingOutput: reviewingOutput,
                 ),
               ],
             ),
@@ -372,7 +387,9 @@ void main() {
       await tester.pump();
     }
 
-    testWidgets('свайп двумя пальцами влево шлёт стрелку влево', (tester) async {
+    testWidgets('свайп двумя пальцами влево шлёт стрелку влево', (
+      tester,
+    ) async {
       await pump(tester, isTmux: false);
       final a = await tester.startGesture(const Offset(200, 200), pointer: 1);
       final b = await tester.startGesture(const Offset(260, 200), pointer: 2);
@@ -388,29 +405,42 @@ void main() {
       await tester.pumpAndSettle();
     });
 
-    Future<void> openWheel(WidgetTester tester, {Offset center = const Offset(200, 300)}) async {
-      final ga = await tester.startGesture(center - const Offset(20, 0), pointer: 1);
+    Future<void> openWheel(
+      WidgetTester tester, {
+      Offset center = const Offset(200, 300),
+    }) async {
+      final ga = await tester.startGesture(
+        center - const Offset(20, 0),
+        pointer: 1,
+      );
       final gb = await tester.startGesture(center, pointer: 2);
-      final gc = await tester.startGesture(center + const Offset(20, 0), pointer: 3);
+      final gc = await tester.startGesture(
+        center + const Offset(20, 0),
+        pointer: 3,
+      );
       await ga.up();
       await gb.up();
       await gc.up();
       await tester.pump();
     }
 
-    testWidgets('тап тремя пальцами открывает колесо, тап по сектору ^C шлёт Ctrl+C', (tester) async {
-      await pump(tester, isTmux: false);
-      await openWheel(tester);
-      expect(find.byType(QuickActionWheel), findsOneWidget);
-      await tester.tapAt(const Offset(200, 300 - 75));
-      await tester.pumpAndSettle();
-      expect(raw, ['\x03']);
-      expect(find.byType(QuickActionWheel), findsNothing);
-      expect(out, isEmpty);
-    });
+    testWidgets(
+      'тап тремя пальцами открывает колесо, тап по сектору ^C шлёт Ctrl+C',
+      (tester) async {
+        await pump(tester, isTmux: false);
+        await openWheel(tester);
+        expect(find.byType(QuickActionWheel), findsOneWidget);
+        await tester.tapAt(const Offset(200, 300 - 75));
+        await tester.pumpAndSettle();
+        expect(raw, ['\x03']);
+        expect(find.byType(QuickActionWheel), findsNothing);
+        expect(out, isEmpty);
+      },
+    );
 
-    testWidgets('тап по сектору ^D шлёт его последовательность',
-        (tester) async {
+    testWidgets('тап по сектору ^D шлёт его последовательность', (
+      tester,
+    ) async {
       await pump(tester, isTmux: false);
       await openWheel(tester);
       expect(find.byType(QuickActionWheel), findsOneWidget);
@@ -422,35 +452,39 @@ void main() {
       expect(find.byType(QuickActionWheel), findsNothing);
     });
 
-    testWidgets('тап вне закреплённого колеса закрывает его и не доходит до терминала',
-        (tester) async {
-      await pump(tester, isTmux: false);
-      terminal.write('\x1b[?1000h\x1b[?1006h');
-      await openWheel(tester);
-      await tester.tapAt(const Offset(20, 20));
-      await tester.pumpAndSettle();
-      expect(raw, isEmpty);
-      expect(out, isEmpty);
-      expect(find.byType(QuickActionWheel), findsNothing);
-    });
+    testWidgets(
+      'тап вне закреплённого колеса закрывает его и не доходит до терминала',
+      (tester) async {
+        await pump(tester, isTmux: false);
+        terminal.write('\x1b[?1000h\x1b[?1006h');
+        await openWheel(tester);
+        await tester.tapAt(const Offset(20, 20));
+        await tester.pumpAndSettle();
+        expect(raw, isEmpty);
+        expect(out, isEmpty);
+        expect(find.byType(QuickActionWheel), findsNothing);
+      },
+    );
 
-    testWidgets('long-press в mouse mode шлёт TUI двойной клик, а при отпускании — up',
-        (tester) async {
+    testWidgets('удержание в мышином TUI выделяет текст, не шлёт клик', (
+      tester,
+    ) async {
       await pump(tester, isTmux: false);
-      terminal.write('\x1b[?1002h\x1b[?1006h');
-      final g = await tester.startGesture(const Offset(100, 100), pointer: 1);
-      await tester.pump(const Duration(milliseconds: 600));
-      expect(out.map((e) => e.endsWith('M') ? 'd' : 'u'), ['d', 'u', 'd']);
-      await g.moveBy(const Offset(60, 0));
+      terminal.write('\x1b[?1049h\x1b[?1002h\x1b[?1006hhello world');
       await tester.pump();
-      expect(raw.single, startsWith('\x1b[<32;'));
+      final g = await tester.startGesture(const Offset(10, 8), pointer: 1);
+      await tester.pump(const Duration(milliseconds: 600));
+      await g.moveBy(const Offset(66, 0));
       await g.up();
       await tester.pump();
-      expect(out.last, endsWith('m'));
-      expect(out.length, 4);
+      expect(out, isEmpty);
+      expect(raw, isEmpty);
+      expect(terminal.buffer.getText(controller.selection!), contains('hello'));
     });
 
-    testWidgets('long-press без mouse mode выделяет слово локально', (tester) async {
+    testWidgets('long-press без mouse mode выделяет слово локально', (
+      tester,
+    ) async {
       await pump(tester, isTmux: false);
       terminal.write('hello world');
       final g = await tester.startGesture(const Offset(5, 8), pointer: 1);
@@ -468,7 +502,9 @@ void main() {
       expect(raw, ['\x1b']);
     });
 
-    testWidgets('сектор «Файл» вызывает onAttach и ничего не шлёт в канал', (tester) async {
+    testWidgets('сектор «Файл» вызывает onAttach и ничего не шлёт в канал', (
+      tester,
+    ) async {
       var attached = 0;
       await pump(tester, isTmux: false, onAttach: () async => attached++);
       await openWheel(tester, center: const Offset(400, 300));
@@ -492,21 +528,23 @@ void main() {
       await tester.pump();
     }
 
-    testWidgets('двойной тап двумя пальцами: группа → команда вставляется без Enter',
-        (tester) async {
-      await pump(tester, isTmux: false, groups: QuickCommandsDefaults.groups);
-      await openCommands(tester);
-      expect(find.byType(QuickActionWheel), findsOneWidget);
-      // Центр (400,300); «Команды» — сектор 1 из 3 (120° по часовой).
-      await tester.tapAt(const Offset(400 + 69, 300 + 40));
-      await tester.pumpAndSettle();
-      expect(find.byType(QuickActionWheel), findsOneWidget);
-      // «/compact» — сектор 1 из 5 (72°).
-      await tester.tapAt(const Offset(400 + 76, 300 - 25));
-      await tester.pumpAndSettle();
-      expect(out, ['/compact']);
-      expect(find.byType(QuickActionWheel), findsNothing);
-    });
+    testWidgets(
+      'двойной тап двумя пальцами: группа → команда вставляется без Enter',
+      (tester) async {
+        await pump(tester, isTmux: false, groups: QuickCommandsDefaults.groups);
+        await openCommands(tester);
+        expect(find.byType(QuickActionWheel), findsOneWidget);
+        // Центр (400,300); «Команды» — сектор 1 из 3 (120° по часовой).
+        await tester.tapAt(const Offset(400 + 69, 300 + 40));
+        await tester.pumpAndSettle();
+        expect(find.byType(QuickActionWheel), findsOneWidget);
+        // «/compact» — сектор 1 из 5 (72°).
+        await tester.tapAt(const Offset(400 + 76, 300 - 25));
+        await tester.pumpAndSettle();
+        expect(out, ['/compact']);
+        expect(find.byType(QuickActionWheel), findsNothing);
+      },
+    );
 
     testWidgets('центр на уровне команд возвращает к группам', (tester) async {
       await pump(tester, isTmux: false, groups: QuickCommandsDefaults.groups);
@@ -524,7 +562,9 @@ void main() {
       expect(out, ['Запусти тесты и исправь ошибки']);
     });
 
-    testWidgets('тап мимо колеса команд закрывает его, не трогая терминал', (tester) async {
+    testWidgets('тап мимо колеса команд закрывает его, не трогая терминал', (
+      tester,
+    ) async {
       await pump(tester, isTmux: false, groups: QuickCommandsDefaults.groups);
       await openCommands(tester);
       await tester.tapAt(const Offset(20, 20));
@@ -534,7 +574,9 @@ void main() {
       expect(raw, isEmpty);
     });
 
-    testWidgets('без команд двойной тап показывает подсказку, а не колесо', (tester) async {
+    testWidgets('без команд двойной тап показывает подсказку, а не колесо', (
+      tester,
+    ) async {
       await pump(tester, isTmux: false);
       await openCommands(tester);
       await tester.pump();
@@ -543,8 +585,9 @@ void main() {
       await tester.pumpAndSettle(const Duration(seconds: 5));
     });
 
-
-    testWidgets('«Вставить» шлёт текст из системного буфера в канал', (tester) async {
+    testWidgets('«Вставить» шлёт текст из системного буфера в канал', (
+      tester,
+    ) async {
       await pump(
         tester,
         isTmux: false,
@@ -570,7 +613,9 @@ void main() {
       expect(find.text('Буфер обмена пуст'), findsOneWidget);
     });
 
-    testWidgets('«Копировать» пишет выделение в буфер и снимает его', (tester) async {
+    testWidgets('«Копировать» пишет выделение в буфер и снимает его', (
+      tester,
+    ) async {
       await pump(
         tester,
         isTmux: false,
@@ -582,14 +627,18 @@ void main() {
         terminal.buffer.createAnchor(11, 0),
       );
       await openCommands(tester);
-      await tester.tapAt(const Offset(400, 375)); // «Копировать» — сектор 1 из 2
+      await tester.tapAt(
+        const Offset(400, 375),
+      ); // «Копировать» — сектор 1 из 2
       await tester.pumpAndSettle();
       expect(clipboardWrites.single, contains('hello world'));
       expect(controller.selection, isNull);
       expect(out, isEmpty);
     });
 
-    testWidgets('многострочное выделение копируется с переводами строк', (tester) async {
+    testWidgets('многострочное выделение копируется с переводами строк', (
+      tester,
+    ) async {
       await pump(
         tester,
         isTmux: false,
@@ -608,7 +657,9 @@ void main() {
       expect(clipboardWrites.single, contains('two'));
     });
 
-    testWidgets('ошибка записи в буфер — снек, выделение остаётся', (tester) async {
+    testWidgets('ошибка записи в буфер — снек, выделение остаётся', (
+      tester,
+    ) async {
       await pump(
         tester,
         isTmux: false,
@@ -640,12 +691,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(clipboardWrites, isEmpty);
       expect(
-        find.text('Нет выделения: выделите текст long-press'),
+        find.text('Удерживайте палец на тексте и протяните, чтобы выделить'),
         findsOneWidget,
       );
     });
 
-    testWidgets('«Буфер» — первый сектор корня при пользовательских группах', (tester) async {
+    testWidgets('«Буфер» — первый сектор корня при пользовательских группах', (
+      tester,
+    ) async {
       await pump(
         tester,
         isTmux: false,
@@ -662,7 +715,9 @@ void main() {
       expect(out, ['pwd']);
     });
 
-    testWidgets('открытие колеса команд не сбрасывает выделение', (tester) async {
+    testWidgets('открытие колеса команд не сбрасывает выделение', (
+      tester,
+    ) async {
       await pump(
         tester,
         isTmux: false,
@@ -677,7 +732,9 @@ void main() {
       expect(controller.selection, isNotNull);
     });
 
-    testWidgets('вставка сохраняет переводы строк и не режет большой текст', (tester) async {
+    testWidgets('вставка сохраняет переводы строк и не режет большой текст', (
+      tester,
+    ) async {
       final big = '${'x' * 10000}\r\nsecond line\r\n';
       await pump(
         tester,
@@ -688,10 +745,16 @@ void main() {
       await openCommands(tester);
       await tester.tapAt(const Offset(400, 225));
       await tester.pumpAndSettle();
+      expect(out, isEmpty);
+      expect(find.text('Вставить несколько строк?'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Вставить'));
+      await tester.pumpAndSettle();
       expect(out, [big]);
     });
 
-    testWidgets('вставка оборачивается в bracketed paste, если режим включён', (tester) async {
+    testWidgets('вставка оборачивается в bracketed paste, если режим включён', (
+      tester,
+    ) async {
       await pump(
         tester,
         isTmux: false,
@@ -705,58 +768,146 @@ void main() {
       expect(out, ['\x1b[200~a\rb\x1b[201~']);
     });
 
-    testWidgets('тап при включённом mouse mode шлёт клик и не открывает клавиатуру',
-        (tester) async {
-      await pump(tester, isTmux: false);
-      terminal.write('\x1b[?1000h\x1b[?1006h');
-      await tester.tapAt(const Offset(100, 100));
-      expect(out.length, 2);
-      expect(out.first, startsWith('\x1b[<0;'));
-      expect(out.first, endsWith('M'));
-      expect(out.last, endsWith('m'));
-    });
+    testWidgets(
+      'тап при включённом mouse mode шлёт клик и не открывает клавиатуру',
+      (tester) async {
+        await pump(tester, isTmux: false);
+        terminal.write('\x1b[?1000h\x1b[?1006h');
+        await tester.tapAt(const Offset(100, 100));
+        expect(out.length, 2);
+        expect(out.first, startsWith('\x1b[<0;'));
+        expect(out.first, endsWith('M'));
+        expect(out.last, endsWith('m'));
+      },
+    );
 
-    testWidgets('скролл в alt-screen с ?1007h шлёт стрелки, а не wheel (Claude Code)', (tester) async {
-      await pump(tester, isTmux: false);
-      // Ровно набор режимов, который включает Claude Code: alt-screen + клики + SGR + 1007.
-      terminal.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1007h');
-      await tester.dragFrom(const Offset(200, 300), const Offset(0, 120));
-      expect(out, isNotEmpty);
-      expect(out.toSet(), {'\x1b[A'});
-    });
+    testWidgets(
+      'скролл в alt-screen с ?1007h шлёт стрелки, а не wheel (Claude Code)',
+      (tester) async {
+        await pump(tester, isTmux: false);
+        // Ровно набор режимов, который включает Claude Code: alt-screen + клики + SGR + 1007.
+        terminal.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1007h');
+        await tester.dragFrom(const Offset(200, 300), const Offset(0, 120));
+        expect(out, isNotEmpty);
+        expect(out.toSet(), {'\x1b[A'});
+      },
+    );
 
-    testWidgets('?1007h только в alt-screen: в обычном буфере остаётся локальный scrollback',
-        (tester) async {
-      await pump(tester, isTmux: false);
-      terminal.write('\x1b[?1007h');
-      await tester.dragFrom(const Offset(200, 300), const Offset(0, 120));
-      expect(out, isEmpty);
-      expect(raw, isEmpty);
-    });
+    testWidgets(
+      '?1007h только в alt-screen: в обычном буфере остаётся локальный scrollback',
+      (tester) async {
+        await pump(tester, isTmux: false);
+        terminal.write('\x1b[?1007h');
+        await tester.dragFrom(const Offset(200, 300), const Offset(0, 120));
+        expect(out, isEmpty);
+        expect(raw, isEmpty);
+      },
+    );
 
-    testWidgets('приложение с одними кликами (?9h): колесо не теряется, а уходит PgUp в alt-screen',
-        (tester) async {
-      await pump(tester, isTmux: false);
-      terminal.write('\x1b[?1049h\x1b[?9h');
-      await tester.dragFrom(const Offset(200, 300), const Offset(0, 400));
-      expect(out, isNotEmpty);
-      expect(out.toSet(), {'\x1b[5~'});
-    });
+    testWidgets(
+      'приложение с одними кликами (?9h): колесо не теряется, а уходит PgUp в alt-screen',
+      (tester) async {
+        await pump(tester, isTmux: false);
+        terminal.write('\x1b[?1049h\x1b[?9h');
+        await tester.dragFrom(const Offset(200, 300), const Offset(0, 400));
+        expect(out, isNotEmpty);
+        expect(out.toSet(), {'\x1b[5~'});
+      },
+    );
 
-    testWidgets('в tmux mouse mode панели не перехватывает колесо — идёт мост', (tester) async {
-      await pump(tester, isTmux: true);
-      // Тот же набор, что у Claude Code внутри панели: tmux проксирует режим наружу.
-      terminal.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h');
-      await tester.dragFrom(const Offset(200, 300), const Offset(0, 120));
-      expect(out, isEmpty);
-      expect(raw.toSet(), {SshSessionConfig.wheelScrollUpSeq});
-    });
+    testWidgets(
+      'в tmux mouse mode панели не перехватывает колесо — идёт мост',
+      (tester) async {
+        await pump(tester, isTmux: true);
+        // Тот же набор, что у Claude Code внутри панели: tmux проксирует режим наружу.
+        terminal.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h');
+        await tester.dragFrom(const Offset(200, 300), const Offset(0, 120));
+        expect(out, isEmpty);
+        expect(raw.toSet(), {SshSessionConfig.wheelScrollUpSeq});
+      },
+    );
 
-    testWidgets('скролл пальцем вниз в tmux шлёт WHEEL_SCROLL_UP', (tester) async {
+    testWidgets('скролл пальцем вниз в tmux шлёт WHEEL_SCROLL_UP', (
+      tester,
+    ) async {
       await pump(tester, isTmux: true);
       await tester.dragFrom(const Offset(200, 200), const Offset(0, 120));
       expect(raw, isNotEmpty);
       expect(raw.toSet(), {SshSessionConfig.wheelScrollUpSeq});
+    });
+
+    testWidgets(
+      'поиск блокирует клики, прокрутку TUI и двухпальцевые стрелки',
+      (tester) async {
+        await pump(tester, isTmux: true, reviewingOutput: true);
+        terminal.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1007h');
+        await tester.tapAt(const Offset(100, 100));
+        await tester.dragFrom(const Offset(200, 200), const Offset(0, 120));
+        final a = await tester.startGesture(const Offset(200, 200), pointer: 1);
+        final b = await tester.startGesture(const Offset(250, 200), pointer: 2);
+        await a.moveBy(const Offset(-100, 0));
+        await b.moveBy(const Offset(-100, 0));
+        await a.up();
+        await b.up();
+        expect(out, isEmpty);
+        expect(raw, isEmpty);
+        expect(viewKey.currentState!.hasInputConnection, isFalse);
+      },
+    );
+
+    testWidgets(
+      'tmux: DECSET 1007 листает стрелками при видимом alternate screen',
+      (tester) async {
+        await pump(tester, isTmux: true);
+        terminal.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1007h');
+        await tester.dragFrom(const Offset(200, 300), const Offset(0, 100));
+        expect(out.toSet(), {'\x1b[A'});
+        expect(raw, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'tmux: ручной PgUp/PgDn обходит мост, даже без alternate screen',
+      (tester) async {
+        await pump(tester, isTmux: true, scrollMode: TerminalScrollMode.pages);
+        await tester.dragFrom(const Offset(200, 300), const Offset(0, -220));
+        expect(out.toSet(), {'\x1b[6~'});
+        expect(raw, isEmpty);
+      },
+    );
+
+    testWidgets('tmux: ручная история обходит режим прокрутки приложения', (
+      tester,
+    ) async {
+      await pump(tester, isTmux: true, scrollMode: TerminalScrollMode.history);
+      terminal.write('\x1b[?1049h\x1b[?1007h');
+      await tester.dragFrom(const Offset(200, 300), const Offset(0, 100));
+      expect(out, isEmpty);
+      expect(raw.toSet(), {SshSessionConfig.wheelScrollUpSeq});
+    });
+
+    testWidgets('tmux: ручное колесо шлёт SGR в обе стороны', (tester) async {
+      await pump(tester, isTmux: true, scrollMode: TerminalScrollMode.wheel);
+      terminal.write('\x1b[?1000h\x1b[?1006h');
+      await tester.dragFrom(const Offset(200, 200), const Offset(0, 100));
+      expect(raw, isNotEmpty);
+      expect(raw, everyElement(startsWith('\x1b[<64;')));
+      raw.clear();
+      await tester.dragFrom(const Offset(200, 400), const Offset(0, -100));
+      expect(raw, isNotEmpty);
+      expect(raw, everyElement(startsWith('\x1b[<65;')));
+      expect(out, isEmpty);
+    });
+
+    testWidgets('принудительное колесо не шлёт команды в обычный shell', (
+      tester,
+    ) async {
+      await pump(tester, isTmux: true, scrollMode: TerminalScrollMode.wheel);
+      await tester.dragFrom(const Offset(200, 300), const Offset(0, 100));
+      await tester.pumpAndSettle();
+      expect(out, isEmpty);
+      expect(raw, isEmpty);
+      expect(find.textContaining('TUI не принимает колесо'), findsOneWidget);
     });
 
     testWidgets('порог свайпа — константа из конфига', (tester) async {

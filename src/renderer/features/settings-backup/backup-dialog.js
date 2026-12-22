@@ -126,7 +126,7 @@ export class BackupDialog {
     modal.body.appendChild(body)
 
     const cancelBtn = new Button({ variant: 'default', label: 'Отмена', onClick: () => this._settle(null) })
-    const submitBtn = new Button({ variant: 'primary', label: 'Импортировать', onClick: () => submit() })
+    const submitBtn = new Button({ variant: 'primary', label: 'Предпросмотр', onClick: () => submit() })
     modal.footer.append(cancelBtn.element, submitBtn.element)
 
     const submit = () => {
@@ -139,6 +139,34 @@ export class BackupDialog {
     }
 
     return this._open(modal, passField.input)
+  }
+
+  openPreview({ sections, themes, ssh, keys, warnings }) {
+    if (this._modal) return Promise.resolve(null)
+    const modal = this._createModal({ title: 'Что изменится после импорта', size: 'md' })
+    const intro = this._createHint('Настройки заменяются, а темы и SSH-профили объединяются по ID. Записи, которых нет в файле, останутся.')
+    modal.body.appendChild(intro)
+    const labels = { appearance: 'оформление', terminal: 'терминал', sidebar: 'дерево файлов', ssh: 'SSH', agents: 'агенты', quickReplies: 'быстрые ответы' }
+    const rows = [
+      'Изменённые разделы: ' + (sections.map(section => labels[section] || section).join(', ') || 'нет'),
+      `Темы: ${themes.add} новых, ${themes.total - themes.add} обновятся`,
+      `SSH-профили: ${ssh.add} новых, ${ssh.total - ssh.add} обновятся`,
+      ...(keys ? [`Включено файлов ключей: ${keys}. Их содержимое здесь не показывается.`] : []),
+      ...warnings,
+      'После импорта eTty перезапустится. Если что-то пойдёт не так, прежние настройки восстановятся автоматически.'
+    ]
+    const list = document.createElement('ul')
+    list.className = 'settings-backup-warnings'
+    for (const row of rows) {
+      const li = document.createElement('li')
+      li.textContent = row
+      list.appendChild(li)
+    }
+    modal.body.appendChild(list)
+    const cancel = new Button({ variant: 'default', label: 'Отмена', onClick: () => this._settle(null) })
+    const apply = new Button({ variant: 'primary', label: 'Импортировать', onClick: () => this._settle(true) })
+    modal.footer.append(cancel.element, apply.element)
+    return this._open(modal, cancel.element)
   }
 
   /**
@@ -197,7 +225,7 @@ export class BackupDialog {
     this._modal = modal
     // Enter в любом поле = основное действие диалога (как в остальных диалогах приложения)
     modal.dialog.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter' || e.shiftKey) return
+      if (e.key !== 'Enter' || e.shiftKey || e.target.closest('button')) return
       const primary = modal.footer.querySelector('.btn--primary')
       if (!primary) return
       e.preventDefault()

@@ -1,4 +1,5 @@
 import { BrowserWindow, dialog } from 'electron'
+import { randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'fs/promises'
 import log from 'electron-log'
 import { IPC_CHANNELS } from '../../shared/ipc-channels.js'
@@ -7,6 +8,7 @@ import { BACKUP_EXTENSION } from '../backup/backup-format.js'
 const EXPORT_FILTERS = [{ name: 'eTty backup', extensions: [BACKUP_EXTENSION] }]
 const IMPORT_FILTERS = [{ name: 'eTty backup', extensions: [BACKUP_EXTENSION, 'json'] }]
 const MIN_PASSPHRASE_LENGTH = 8
+const PREVIEW_LIFETIME_MS = 5 * 60 * 1000
 
 function defaultBackupFileName() {
   const date = new Date().toISOString().slice(0, 10)
@@ -18,6 +20,7 @@ function defaultBackupFileName() {
  * @param {{ loadSettings, saveSettings, settingsBackup: typeof import('../settings-backup.js') }} deps
  */
 export function registerSettingsHandlers(ipcMain, { loadSettings, saveSettings, settingsBackup }) {
+  const pending = new WeakMap()
   ipcMain.handle(IPC_CHANNELS.SETTINGS_LOAD, () => loadSettings())
   ipcMain.handle(IPC_CHANNELS.SETTINGS_SAVE, (_, settings) => saveSettings(settings))
 
@@ -55,6 +58,7 @@ export function registerSettingsHandlers(ipcMain, { loadSettings, saveSettings, 
   })
 
   ipcMain.handle(IPC_CHANNELS.SETTINGS_BACKUP_PICK_IMPORT, async (event) => {
+    pending.delete(event.sender)
     const win = BrowserWindow.fromWebContents(event.sender)
     const { canceled, filePaths } = await dialog.showOpenDialog(win, {
       title: 'Импорт настроек eTty',
@@ -67,24 +71,55 @@ export function registerSettingsHandlers(ipcMain, { loadSettings, saveSettings, 
     try {
       const contents = await readFile(path, 'utf-8')
       const { encrypted } = settingsBackup.inspectBackupFile(contents)
-      return { path, encrypted }
+      pending.set(event.sender, { path, encrypted })
+      return { encrypted }
     } catch (e) {
       return { success: false, error: e.message }
     }
   })
 
-  ipcMain.handle(IPC_CHANNELS.SETTINGS_BACKUP_IMPORT, async (_, { path, passphrase = '' } = {}) => {
-    if (typeof path !== 'string' || !path) return { success: false, error: 'Файл не выбран' }
+  ipcMain.handle(IPC_CHANNELS.SETTINGS_BACKUP_PREVIEW, async ({ sender }, passphrase = '') => {
+    const request = pending.get(sender)
+    if (!request || typeof passphrase !== 'string') return { success: false, error: 'Файл не выбран' }
+    delete request.plan
     try {
-      const summary = await settingsBackup.applyBackupFile({ path, passphrase })
-      return { success: true, ...summary }
-    } catch (e) {
-      log.error('settings-handlers: failed to import backup', e.message)
-      return {
-        success: false,
-        error: e.message,
-        needPassphrase: e.code === 'PASSPHRASE_REQUIRED'
-      }
+      const { plan, summary } = await settingsBackup.prepareBackupFile({ path: request.path, passphrase })
+      if (pending.get(sender) !== request) return { success: false, error: 'Выбран другой файл' }
+      const token = randomUUID()
+      request.plan = plan
+      request.token = token
+      request.expires = Date.now() + PREVIEW_LIFETIME_MS
+      const expiry = setTimeout(() => {
+        if (pending.get(sender)?.token === token) pending.delete(sender)
+      }, PREVIEW_LIFETIME_MS)
+      expiry.unref?.()
+      return { success: true, token, summary }
+    } catch (error) {
+      return { success: false, error: error.message, retryPassphrase: request.encrypted && (error.code === 'PASSPHRASE_REQUIRED' || error.message === 'Неверный пароль или файл повреждён') }
     }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.SETTINGS_BACKUP_IMPORT, async ({ sender }, token) => {
+    const request = pending.get(sender)
+    if (!request?.plan || request.token !== token || Date.now() >= request.expires) {
+      return { success: false, error: 'Предпросмотр устарел. Выбери файл снова.' }
+    }
+    pending.delete(sender)
+    try {
+      return { success: true, ...await settingsBackup.applyBackupPlan(request.plan) }
+    } catch (error) {
+      log.error('settings-handlers: failed to import backup', error.message)
+      return { success: false, error: error.message }
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.SETTINGS_BACKUP_UNDO_INFO, async () => {
+    try { return { success: true, snapshot: await settingsBackup.lastBackupImport() } }
+    catch (error) { return { success: false, error: error.message } }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.SETTINGS_BACKUP_UNDO, async () => {
+    try { return { success: true, ...await settingsBackup.undoBackupImport() } }
+    catch (error) { return { success: false, error: error.message } }
   })
 }

@@ -12,10 +12,19 @@ import 'package:mobile/ui/terminal/clipboard_actions.dart';
 import 'package:mobile/ui/terminal/quick_action_runner.dart';
 import 'package:mobile/ui/terminal/quick_action_wheel.dart';
 import 'package:mobile/ui/terminal/scroll_bridge.dart';
+import 'package:mobile/ui/terminal/terminal_wheel_report.dart';
 
 typedef GestureTimerFactory = Timer Function(Duration d, void Function() cb);
 
-enum _Phase { idle, pending, scrolling, longPress, twoFinger, threeFinger, ignored }
+enum _Phase {
+  idle,
+  pending,
+  scrolling,
+  longPress,
+  twoFinger,
+  threeFinger,
+  ignored,
+}
 
 /// Чистая логика разбора касаний терминала (без виджетов) — отделяет тап, скролл одним пальцем,
 /// long-press и свайп двумя пальцами. Встроенные жесты `xterm.TerminalView` (Scrollable,
@@ -125,8 +134,7 @@ class TerminalGestureInterpreter {
     _pointers[id] = position;
     switch (_phase) {
       case _Phase.pending:
-        if ((position - _startPos).distance >
-            TerminalGestureConfig.tapSlopPx) {
+        if ((position - _startPos).distance > TerminalGestureConfig.tapSlopPx) {
           _cancelTimer();
           _phase = _Phase.scrolling;
           onScroll?.call(position.dy - _startPos.dy, position);
@@ -141,11 +149,15 @@ class TerminalGestureInterpreter {
       case _Phase.twoFinger:
         if (_swipeFired) return;
         final delta = _centroid() - _swipeStartCentroid;
-        if (delta.distance > TerminalGestureConfig.tapSlopPx) _twoFingerMoved = true;
+        if (delta.distance > TerminalGestureConfig.tapSlopPx) {
+          _twoFingerMoved = true;
+        }
         if (delta.distance < TerminalGestureConfig.swipeThresholdPx) return;
         _swipeFired = true;
         if (delta.dx.abs() >= delta.dy.abs()) {
-          onSwipe?.call(delta.dx < 0 ? AxisDirection.left : AxisDirection.right);
+          onSwipe?.call(
+            delta.dx < 0 ? AxisDirection.left : AxisDirection.right,
+          );
         } else {
           onSwipe?.call(delta.dy < 0 ? AxisDirection.up : AxisDirection.down);
         }
@@ -210,14 +222,16 @@ class TerminalGestureInterpreter {
     final now = _clock();
     if (_swipeFired ||
         _twoFingerMoved ||
-        (now - _twoDownAt).inMilliseconds > TerminalGestureConfig.twoFingerTapMaxMs) {
+        (now - _twoDownAt).inMilliseconds >
+            TerminalGestureConfig.twoFingerTapMaxMs) {
       _lastTapAt = null;
       return;
     }
     final pos = _centroid();
     final prev = _lastTapAt;
     if (prev != null &&
-        (now - prev).inMilliseconds <= TerminalGestureConfig.doubleTapWindowMs &&
+        (now - prev).inMilliseconds <=
+            TerminalGestureConfig.doubleTapWindowMs &&
         (pos - _lastTapPos).distance <= TerminalGestureConfig.doubleTapSlopPx) {
       _lastTapAt = null;
       onTwoFingerDoubleTap?.call(pos);
@@ -231,7 +245,8 @@ class TerminalGestureInterpreter {
   /// последним позициям до отрыва — после отпускания пальца он прыгает.
   void _maybeThreeFingerTap() {
     if (_threeFingerMoved ||
-        (_clock() - _threeDownAt).inMilliseconds > TerminalGestureConfig.threeFingerTapMaxMs) {
+        (_clock() - _threeDownAt).inMilliseconds >
+            TerminalGestureConfig.threeFingerTapMaxMs) {
       return;
     }
     onThreeFingerTap?.call(_threeLastCentroid);
@@ -251,10 +266,13 @@ class TerminalGestureInterpreter {
   }
 }
 
-/// Слой поверх `xterm.TerminalView`, перехватывающий все касания и маршрутизирующий их:
-/// мышь TUI-приложения (если оно включило mouse mode) → колесо/клик; tmux → мост
-/// [ScrollDeltaAccumulator]; иначе локальный scrollback. Свайп двумя пальцами всегда шлёт стрелку,
-/// тап тремя пальцами открывает колесо быстрых действий ([QuickActionWheel]).
+/// Способ прокрутки выбирается отдельно для каждой открытой вкладки.
+enum TerminalScrollMode { automatic, history, wheel, pages, arrows }
+
+enum _ScrollTarget { local, tmux, wheel, pages, arrows }
+
+/// Короткий тап остаётся кликом TUI, удержание выделяет текст локально.
+/// Вертикальный свайп направляется в выбранный режим прокрутки.
 class TerminalGestureLayer extends StatefulWidget {
   const TerminalGestureLayer({
     super.key,
@@ -264,10 +282,14 @@ class TerminalGestureLayer extends StatefulWidget {
     required this.scrollController,
     required this.isTmux,
     required this.write,
+    required this.writeBytes,
     this.quickActions = QuickActionsConfig.defaultActions,
     this.commandGroups = const [],
     this.onAttach,
     this.panelOpen = false,
+    this.reviewingOutput = false,
+    this.scrollMode = TerminalScrollMode.automatic,
+    this.canPaste,
   });
 
   final xterm.Terminal terminal;
@@ -280,6 +302,9 @@ class TerminalGestureLayer extends StatefulWidget {
 
   /// Прямая запись в SSH-канал (tmux-мост колеса).
   final void Function(String data) write;
+
+  /// Протокол мыши X10 использует сырые байты, а не UTF-8.
+  final void Function(Uint8List data) writeBytes;
 
   /// Действия колеса быстрых действий (тап тремя пальцами), по часовой с 12 часов.
   final List<QuickAction> quickActions;
@@ -294,6 +319,11 @@ class TerminalGestureLayer extends StatefulWidget {
   /// терминала одновременно — это не «больше возможностей», а нечитаемый экран.
   final bool panelOpen;
 
+  /// Поиск принимает клавиатуру сам; жесты терминала читают вывод, не шлют PTY-ввод.
+  final bool reviewingOutput;
+  final TerminalScrollMode scrollMode;
+  final bool Function()? canPaste;
+
   @override
   State<TerminalGestureLayer> createState() => _TerminalGestureLayerState();
 }
@@ -301,12 +331,10 @@ class TerminalGestureLayer extends StatefulWidget {
 class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
   late final TerminalGestureInterpreter _interpreter;
   late final ScrollDeltaAccumulator _tmuxScroll;
-  double _mouseWheelPx = 0;
+  double _scrollPx = 0;
+  _ScrollTarget? _scrollTarget;
+  bool _wheelUnavailableShown = false;
   Offset _longPressOrigin = Offset.zero;
-
-  /// Long-press идёт в mouse mode: вместо выделения xterm пальцы эмулируют мышь для TUI.
-  bool _mouseLongPress = false;
-  xterm.CellOffset? _lastDragCell;
 
   /// Последняя сработавшая стрелка свайпа и счётчик — для визуальной подсказки (вспышка в центре).
   AxisDirection? _flashDirection;
@@ -336,7 +364,6 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
       onScroll: _onScroll,
       onLongPressStart: _onLongPressStart,
       onLongPressMove: _onLongPressMove,
-      onLongPressEnd: _onLongPressEnd,
       onSwipe: _onSwipe,
       onThreeFingerTap: _onThreeFingerTap,
       onTwoFingerDoubleTap: _onTwoFingerDoubleTap,
@@ -348,7 +375,16 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
     super.didUpdateWidget(oldWidget);
     // Панель открыли — закреплённое колесо закрываем без setState: перестройка уже идёт, а
     // повторный setState в didUpdateWidget — лишний кадр.
-    if (widget.panelOpen && !oldWidget.panelOpen) _clearWheelState();
+    if ((widget.panelOpen && !oldWidget.panelOpen) || widget.reviewingOutput) {
+      _clearWheelState();
+    }
+    if (widget.scrollMode != oldWidget.scrollMode ||
+        widget.isTmux != oldWidget.isTmux) {
+      _scrollTarget = null;
+      _scrollPx = 0;
+      _tmuxScroll.reset();
+      _wheelUnavailableShown = false;
+    }
   }
 
   @override
@@ -382,7 +418,10 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
       widget.controller.clearSelection();
       return;
     }
-    if (_view != null && _mouseMode) {
+    if (widget.reviewingOutput) return;
+    final scroll = widget.scrollController;
+    final atLiveScreen = !scroll.hasClients || scroll.position.extentAfter < 1;
+    if (_view != null && _mouseMode && atLiveScreen) {
       final cell = _viewportCell(position);
       final t = widget.terminal;
       if (t.mouseInput(
@@ -401,124 +440,109 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
     _view?.requestKeyboard();
   }
 
-  /// В mouse mode (Claude Code и т.п.) выделение рисует само приложение по двойному клику и
-  /// протяжке, а локальное выделение xterm TUI перекрывает/сбрасывает. Поэтому long-press = двойной
-  /// клик (слово), дальше движение пальца — протяжка с зажатой кнопкой, отпускание — mouse up.
   void _onLongPressStart(Offset p) {
     _longPressOrigin = p;
-    if (_view != null && _mouseMode) {
-      final cell = _viewportCell(p);
-      final t = widget.terminal;
-      const left = xterm.TerminalMouseButton.left;
-      if (t.mouseInput(left, xterm.TerminalMouseButtonState.down, cell)) {
-        t.mouseInput(left, xterm.TerminalMouseButtonState.up, cell);
-        t.mouseInput(left, xterm.TerminalMouseButtonState.down, cell);
-        _mouseLongPress = true;
-        _lastDragCell = cell;
-        HapticFeedback.selectionClick();
-        return;
-      }
-    }
     _view?.renderTerminal.selectWord(_local(p));
+    HapticFeedback.selectionClick();
   }
 
   void _onLongPressMove(Offset p) {
-    if (!_mouseLongPress) {
-      _view?.renderTerminal.selectWord(_local(_longPressOrigin), _local(p));
-      return;
-    }
-    final t = widget.terminal;
-    // Движение с зажатой кнопкой есть только в режимах 1002/1003 и SGR-кодировке.
-    final dragReported = t.mouseMode == xterm.MouseMode.upDownScrollDrag ||
-        t.mouseMode == xterm.MouseMode.upDownScrollMove;
-    if (!dragReported || t.mouseReportMode != xterm.MouseReportMode.sgr) return;
-    final cell = _viewportCell(p);
-    if (cell == _lastDragCell) return;
-    _lastDragCell = cell;
-    // 32 = флаг движения, 0 = левая кнопка.
-    widget.write('\x1b[<32;${cell.x + 1};${cell.y + 1}M');
+    _view?.renderTerminal.selectWord(_local(_longPressOrigin), _local(p));
   }
 
-  void _onLongPressEnd(Offset p) {
-    if (!_mouseLongPress) return;
-    _mouseLongPress = false;
-    _lastDragCell = null;
-    if (_view == null) return;
-    widget.terminal.mouseInput(
-      xterm.TerminalMouseButton.left,
-      xterm.TerminalMouseButtonState.up,
-      _viewportCell(p),
-    );
+  _ScrollTarget get _historyTarget =>
+      widget.isTmux ? _ScrollTarget.tmux : _ScrollTarget.local;
+
+  _ScrollTarget get _automaticTarget {
+    final t = widget.terminal;
+    if (t.isUsingAltBuffer && t.altBufferMouseScrollMode) {
+      return _ScrollTarget.arrows;
+    }
+    // tmux владеет историей панели и сам выбирает PgUp/PgDn для alternate screen.
+    if (widget.isTmux) return _ScrollTarget.tmux;
+    if (t.mouseMode.reportScroll) return _ScrollTarget.wheel;
+    return t.isUsingAltBuffer ? _ScrollTarget.pages : _ScrollTarget.local;
   }
 
   /// [deltaY] > 0 — контент тянут вниз (к старому выводу).
   void _onScroll(double deltaY, Offset position) {
     final view = _view;
-    if (view == null) return;
+    if (view == null || deltaY == 0) return;
     final t = widget.terminal;
     final lineHeight = view.renderTerminal.lineHeight;
-
-    // tmux-вкладка: жестом владеет tmux. Приложение в панели может включить mouse mode, и tmux
-    // проксирует этот режим наружу — тогда wheel-репорт уходит панели мимо copy-mode, а TUI вроде
-    // Claude Code (1000 = только клики) его игнорирует. Поэтому колесо здесь всегда идёт мостом:
-    // tmux сам выбирает copy-mode для обычного экрана и PgUp для alternate screen.
-    if (widget.isTmux) {
-      // Аккумулятор: положительное = вниз (новый вывод), палец вниз = история вверх.
+    if (lineHeight <= 0 || t.viewHeight <= 0) return;
+    if (widget.scrollMode == TerminalScrollMode.wheel &&
+        !t.mouseMode.reportScroll) {
+      if (!_wheelUnavailableShown) {
+        _wheelUnavailableShown = true;
+        _snack('TUI не принимает колесо. Попробуйте PgUp/PgDn или стрелки.');
+      }
+      return;
+    }
+    final target = widget.reviewingOutput
+        ? _ScrollTarget.local
+        : switch (widget.scrollMode) {
+            TerminalScrollMode.automatic => _automaticTarget,
+            TerminalScrollMode.history => _historyTarget,
+            TerminalScrollMode.wheel => _ScrollTarget.wheel,
+            TerminalScrollMode.pages => _ScrollTarget.pages,
+            TerminalScrollMode.arrows => _ScrollTarget.arrows,
+          };
+    if (_scrollTarget != target) {
+      _scrollTarget = target;
+      _scrollPx = 0;
+      _tmuxScroll.reset();
+    }
+    if (target == _ScrollTarget.tmux) {
       _tmuxScroll.addDelta(-deltaY);
       return;
     }
-
-    // DECSET 1007 — alternate scroll mode: в alt-screen приложение просит превращать колесо в
-    // ↑/↓. Так делает Claude Code: он включает 1000 (только клики) вместе с 1007, и wheel-репорт
-    // ему бесполезен. xterm.dart этот режим разбирает, но сам не применяет — применяем здесь.
-    if (t.isUsingAltBuffer && t.altBufferMouseScrollMode) {
-      _mouseWheelPx += deltaY;
-      while (_mouseWheelPx.abs() >= lineHeight) {
-        final up = _mouseWheelPx > 0;
-        t.keyInput(up ? xterm.TerminalKey.arrowUp : xterm.TerminalKey.arrowDown);
-        _mouseWheelPx -= up ? lineHeight : -lineHeight;
+    if (target == _ScrollTarget.local) {
+      if (widget.scrollController.hasClients) {
+        final scroll = widget.scrollController.position;
+        if (!scroll.hasContentDimensions) return;
+        final next = (scroll.pixels - deltaY).clamp(
+          scroll.minScrollExtent,
+          scroll.maxScrollExtent,
+        );
+        if (next != scroll.pixels) scroll.jumpTo(next);
       }
       return;
     }
-
-    if (_mouseMode) {
-      _mouseWheelPx += deltaY;
-      final cell = _viewportCell(position);
-      var handled = true;
-      while (handled && _mouseWheelPx.abs() >= lineHeight) {
-        final up = _mouseWheelPx > 0;
-        handled = t.mouseInput(
-          up
-              ? xterm.TerminalMouseButton.wheelUp
-              : xterm.TerminalMouseButton.wheelDown,
-          xterm.TerminalMouseButtonState.down,
-          cell,
-        );
-        _mouseWheelPx -= up ? lineHeight : -lineHeight;
+    if (_scrollPx.sign != deltaY.sign) _scrollPx = 0;
+    _scrollPx += deltaY;
+    final stepPx = target == _ScrollTarget.pages
+        ? lineHeight * TerminalGestureConfig.altBufferPageLines
+        : lineHeight;
+    while (_scrollPx.abs() >= stepPx) {
+      final up = _scrollPx > 0;
+      _scrollPx -= up ? stepPx : -stepPx;
+      switch (target) {
+        case _ScrollTarget.wheel:
+          widget.writeBytes(
+            encodeTerminalWheel(
+              up: up,
+              cell: _viewportCell(position),
+              mode: t.mouseReportMode,
+            ),
+          );
+        case _ScrollTarget.pages:
+          t.keyInput(
+            up ? xterm.TerminalKey.pageUp : xterm.TerminalKey.pageDown,
+          );
+        case _ScrollTarget.arrows:
+          t.keyInput(
+            up ? xterm.TerminalKey.arrowUp : xterm.TerminalKey.arrowDown,
+          );
+        case _ScrollTarget.local:
+        case _ScrollTarget.tmux:
+          break;
       }
-      // Приложение запросило только клики (DECSET 9) — колесо оно не увидит, и жест не должен
-      // теряться: отдаём прокрутку следующим ветками (PgUp в alt-screen, scrollback в обычном).
-      if (handled) return;
-      _mouseWheelPx = 0;
-    }
-    if (t.isUsingAltBuffer) {
-      _mouseWheelPx += deltaY;
-      // PgUp/PgDn вместо стрелок: стрелки TUI трактует как историю ввода, а не прокрутку вывода.
-      final stepPx = lineHeight * TerminalGestureConfig.altBufferPageLines;
-      while (_mouseWheelPx.abs() >= stepPx) {
-        final up = _mouseWheelPx > 0;
-        t.keyInput(up ? xterm.TerminalKey.pageUp : xterm.TerminalKey.pageDown);
-        _mouseWheelPx -= up ? stepPx : -stepPx;
-      }
-    } else if (widget.scrollController.hasClients) {
-      final pos = widget.scrollController.position;
-      widget.scrollController.jumpTo(
-        (pos.pixels - deltaY).clamp(pos.minScrollExtent, pos.maxScrollExtent),
-      );
     }
   }
 
   void _onSwipe(AxisDirection direction) {
+    if (widget.reviewingOutput) return;
     setState(() {
       _flashDirection = direction;
       _flashSeq++;
@@ -535,7 +559,8 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
     const m = QuickActionsConfig.radiusPx + QuickActionsConfig.edgeMarginPx;
     final size = (context.findRenderObject() as RenderBox?)?.size;
     if (size == null) return p;
-    double clamp(double v, double max) => max < 2 * m ? max / 2 : v.clamp(m, max - m);
+    double clamp(double v, double max) =>
+        max < 2 * m ? max / 2 : v.clamp(m, max - m);
     return Offset(clamp(p.dx, size.width), clamp(p.dy, size.height));
   }
 
@@ -565,6 +590,7 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
   }
 
   void _onThreeFingerTap(Offset p) {
+    if (widget.reviewingOutput) return;
     if (widget.quickActions.isEmpty) {
       _snack('Нет быстрых действий — добавьте их в настройках');
       return;
@@ -592,8 +618,11 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
 
   void _onCommandsWheelTap(Offset p, int? sector) {
     if (sector == null) {
-      final inCenter = (p - _wheelCenter!).distance < QuickActionsConfig.deadZonePx;
-      if (inCenter && _commandGroup != null && widget.commandGroups.length > 1) {
+      final inCenter =
+          (p - _wheelCenter!).distance < QuickActionsConfig.deadZonePx;
+      if (inCenter &&
+          _commandGroup != null &&
+          widget.commandGroups.length > 1) {
         HapticFeedback.selectionClick();
         setState(() => _commandGroup = null);
       } else {
@@ -613,7 +642,13 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
       case QuickCommandKind.text:
         widget.terminal.paste(command.text);
       case QuickCommandKind.paste:
-        unawaited(pasteFromClipboard(context, terminal: widget.terminal));
+        unawaited(
+          pasteFromClipboard(
+            context,
+            terminal: widget.terminal,
+            canPaste: widget.canPaste,
+          ),
+        );
       case QuickCommandKind.copy:
         unawaited(
           copySelectionToClipboard(
@@ -627,7 +662,9 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
 
   void _enterGroup(int index) {
     if (widget.commandGroups[index].commands.isEmpty) {
-      _snack('Группа «${widget.commandGroups[index].label}» пуста — добавьте команды в настройках');
+      _snack(
+        'Группа «${widget.commandGroups[index].label}» пуста — добавьте команды в настройках',
+      );
       return;
     }
     HapticFeedback.selectionClick();
@@ -635,7 +672,10 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
   }
 
   void _onTwoFingerDoubleTap(Offset p) {
-    final groups = widget.commandGroups.where((g) => g.commands.isNotEmpty).toList();
+    if (widget.reviewingOutput) return;
+    final groups = widget.commandGroups
+        .where((g) => g.commands.isNotEmpty)
+        .toList();
     if (groups.isEmpty) {
       _snack('Нет быстрых команд — добавьте их в настройках');
       return;
@@ -666,6 +706,7 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
         controller: widget.controller,
         write: widget.write,
         onAttach: widget.onAttach,
+        canPaste: widget.canPaste,
       ),
     );
   }
@@ -696,7 +737,8 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
       onPointerDown: (e) {
         if (!_wheelPinned) _interpreter.pointerDown(e.pointer, e.localPosition);
       },
-      onPointerMove: (e) => _interpreter.pointerMove(e.pointer, e.localPosition),
+      onPointerMove: (e) =>
+          _interpreter.pointerMove(e.pointer, e.localPosition),
       onPointerUp: (e) => _interpreter.pointerUp(e.pointer, e.localPosition),
       onPointerCancel: (e) => _interpreter.pointerCancel(e.pointer),
       onPointerSignal: _onSignal,
@@ -714,7 +756,10 @@ class _TerminalGestureLayerState extends State<TerminalGestureLayer> {
             QuickActionWheel(
               center: _wheelCenter!,
               labels: _wheelLabels,
-              centerLabel: _commandsWheel && _commandGroup != null && widget.commandGroups.length > 1
+              centerLabel:
+                  _commandsWheel &&
+                      _commandGroup != null &&
+                      widget.commandGroups.length > 1
                   ? '←'
                   : '✕',
               highlighted: _wheelHighlight,

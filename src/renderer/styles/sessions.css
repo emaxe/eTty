@@ -1,0 +1,13 @@
+.sessions-tools{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:var(--space-2);align-items:center}
+.sessions-tools>*{min-width:0;max-width:100%}
+.sessions-hint,.session-row-sub{color:var(--text-secondary);font-size:var(--fs-sm);overflow-wrap:anywhere}
+.sessions-hint{margin:var(--space-3) 0}
+.sessions-list{list-style:none;padding:0;margin:0}
+.session-row{display:flex;gap:var(--space-3);align-items:center;justify-content:space-between;padding:var(--space-3) 0;border-bottom:1px solid var(--border)}
+.session-row-info{min-width:0}
+.session-row-name{overflow-wrap:anywhere}
+.session-row-sub{margin:var(--space-1) 0}
+.session-row .btn{flex:none}
+.settings-dialog-body .settings-backup-warnings{overflow-wrap:anywhere}
+@media(max-width:620px){.sessions-tools{grid-template-columns:minmax(0,1fr) auto}.sessions-search{grid-column:1/-1}}
+@media(max-width:440px){.sessions-tools{grid-template-columns:minmax(0,1fr)}.session-row{align-items:flex-start}}

@@ -24,6 +24,8 @@ class ScrollDeltaAccumulator {
   /// `PointerScrollEvent.scrollDelta.dy`/`ScrollUpdateNotification.scrollDelta` в Flutter (и
   /// `WheelEvent.deltaY` в DOM, откуда его унаследовал десктоп).
   void addDelta(double deltaY) {
+    if (deltaY == 0) return;
+    if (_accumPx.sign != deltaY.sign) _accumPx = 0;
     _accumPx += deltaY;
     while (_accumPx >= wheelPxPerTick) {
       write(SshSessionConfig.wheelScrollDownSeq);

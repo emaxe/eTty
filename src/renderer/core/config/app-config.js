@@ -5,6 +5,7 @@
 export const APP_CONFIG = Object.freeze({
   // Polling intervals (ms)
   STATUS_POLL_INTERVAL_MS: 5000,
+  SESSIONS_PANEL_REFRESH_MS: 2000,
   GIT_STATUS_POLL_INTERVAL_MS: 5000,
 
   // Debounce / batch delays (ms)

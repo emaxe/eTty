@@ -3,7 +3,7 @@
  * Creates services, wires all IPC handlers via domain modules, instantiates AppService.
  * All application lifecycle logic lives in AppService (window, menu, updater, state save).
  */
-import { app, ipcMain, powerMonitor, screen } from 'electron'
+import { app, dialog, ipcMain, powerMonitor, screen } from 'electron'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -105,6 +105,14 @@ app.whenReady().then(async () => {
   // PATH прогревается в фоне (startAgentAutoRefresh): холодный login-shell
   // с nvm может идти секунды и не должен задерживать окно.
   cleanupOrphanedControlSockets()
+  try {
+    await settingsBackup.recoverBackupImport()
+  } catch (error) {
+    log.error('settings-backup: failed to recover pending import', error.message)
+    dialog.showErrorBox('Восстановление настроек eTty', 'Не удалось завершить откат импорта. Снимок сохранён. Проверьте свободное место и права на папку настроек, затем запустите приложение снова.')
+    app.exit(1)
+    return
+  }
 
   appService.startAgentAutoRefresh()
   appService.startAutoUpdater()
