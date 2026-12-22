@@ -3,11 +3,12 @@
  * Creates services, wires all IPC handlers via domain modules, instantiates AppService.
  * All application lifecycle logic lives in AppService (window, menu, updater, state save).
  */
-import { app, dialog, ipcMain, powerMonitor, screen } from 'electron'
+import { app, dialog, ipcMain, powerMonitor, screen, safeStorage } from 'electron'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import log from 'electron-log'
+import { DraftStore } from './draft-store.js'
 import { PtyManager } from './pty-manager'
 import { FileManager } from './file-manager'
 import { HistoryManager } from './history-manager'
@@ -27,6 +28,7 @@ import * as sshStore from './ssh-store.js'
 import { AppService } from './services/app-service.js'
 import { TrackpadGestureService } from './services/trackpad-gesture-service.js'
 import {
+  registerDraftHandlers,
   registerPtyHandlers,
   registerFsHandlers,
   registerWindowHandlers,
@@ -67,9 +69,10 @@ const appService = new AppService({
   sshConnectionMasters,
 })
 
+let draftStore=null
+let closeDrafts=null
 let trackpadService = null
 let diagnosticsInterval = null
-let isQuitting = false
 
 /**
  * Удаляет осиротевшие каталоги ControlMaster-сокетов (`etty-cm-*`) и askpass-скриптов
@@ -117,10 +120,12 @@ app.whenReady().then(async () => {
   appService.startAgentAutoRefresh()
   appService.startAutoUpdater()
 
+  draftStore = new DraftStore({ dir:path.join(app.getPath('userData'),'eTty','drafts'), safeStorage })
+  registerDraftHandlers(ipcMain,{draftStore,getWindow:()=>appService.mainWindow,getCloseRequestId:()=>appService.activeCloseRequestId,ptyManager,sshSessionRegistry,sshStore})
   registerPtyHandlers(ipcMain, { ptyManager, historyManager, sshStore, shellPathResolver, sshSessionRegistry })
   registerFsHandlers(ipcMain, { fsProviderRegistry })
   registerWindowHandlers(ipcMain)
-  registerAppHandlers(ipcMain)
+  registerAppHandlers(ipcMain, { appService })
   registerTabsHandlers(ipcMain, { saveTabState, loadTabState, deleteTabState, hasTabState, validatePath })
   registerHistoryHandlers(ipcMain, { historyManager })
   registerSettingsHandlers(ipcMain, { loadSettings, saveSettings, settingsBackup })
@@ -135,7 +140,8 @@ app.whenReady().then(async () => {
 
   ipcMain.on(IPC_CHANNELS.TABS_STATE_CHANGED, () => appService.rebuildMenu())
 
-  appService.createWindow()
+  const mainWindow=appService.createWindow()
+  mainWindow.once('closed',()=>{closeDrafts=draftStore.finishClose(appService.grantedCloseRequestId)})
 
   // Periodic main-process diagnostics (every 10s)
   diagnosticsInterval = setInterval(() => {
@@ -158,10 +164,10 @@ app.on('window-all-closed', () => {
   appService.quit()
 })
 
-app.on('before-quit', async (e) => {
-  if (isQuitting) return
-  isQuitting = true
-  e.preventDefault()
-  await appService.beforeQuit()
-  app.quit()
+app.on('will-quit',e=>{
+  if(closeDrafts){e.preventDefault();const pending=closeDrafts;closeDrafts=null;pending.finally(()=>app.quit())}
+})
+
+app.on('before-quit', (e) => {
+  appService.handleBeforeQuit(e)
 })

@@ -1,3 +1,4 @@
+export { registerDraftHandlers } from './draft-handlers.js'
 export { registerPtyHandlers } from './pty-handlers.js'
 export { registerFsHandlers } from './fs-handlers.js'
 export { registerWindowHandlers } from './window-handlers.js'

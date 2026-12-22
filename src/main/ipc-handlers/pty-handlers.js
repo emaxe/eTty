@@ -174,6 +174,8 @@ export function registerPtyHandlers(ipcMain, { ptyManager, historyManager, sshSt
         log.error('[PtyHandlers] Failed to spawn SSH session', e.message)
         return { error: e.message }
       }
+      const registered = sshSessionRegistry.get(result.pid)
+      if (registered) registered.draftIdentity = {connectionId: connection.id, host: connection.host, user: connection.user, port: Number(connection.port || 22)}
       watchSshFsReadiness(result.pid, {
         sshSessionRegistry,
         sshLaunch,

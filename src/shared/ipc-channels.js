@@ -4,6 +4,20 @@
  */
 
 export const IPC_CHANNELS = Object.freeze({
+  // Draft recovery
+  DRAFT_STATUS: 'draft:status',
+  DRAFT_CONSENT: 'draft:consent',
+  DRAFT_BIND: 'draft:bind',
+  DRAFT_CONTEXT: 'draft:context',
+  DRAFT_CLAIM: 'draft:claim',
+  DRAFT_RELEASE: 'draft:release',
+  DRAFT_PUT: 'draft:put',
+  DRAFT_LIST: 'draft:list',
+  DRAFT_OPEN: 'draft:open',
+  DRAFT_REMOVE: 'draft:remove',
+  DRAFT_WARNING: 'draft:warning',
+  DRAFT_STAGE_CLOSE: 'draft:stage-close',
+
   // PTY
   PTY_CREATE: 'pty:create',
   PTY_WRITE: 'pty:write',

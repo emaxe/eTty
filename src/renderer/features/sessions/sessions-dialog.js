@@ -44,7 +44,12 @@ export class SessionsDialog {
     this._list = make('ul', 'sessions-list')
     this._modal.body.append(tools, this._status, this._list)
     this._search.addEventListener('input', () => this._render(true))
-    this._unlisten = eventBus.on('sessions.open', () => this.open())
+    this._offOpen = eventBus.on('sessions.open', () => this.open())
+    this._offRefresh = eventBus.on('sessions.refresh', () => {
+      if (!this._modal.isOpen) return
+      if (this._hosts.value) this._fetch()
+      else this._render(true)
+    })
   }
 
   open() {
@@ -132,7 +137,8 @@ export class SessionsDialog {
   }
 
   destroy() {
-    this._unlisten()
+    this._offOpen?.()
+    this._offRefresh?.()
     this._closed()
     this._modal.destroy()
   }

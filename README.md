@@ -273,6 +273,31 @@ npm install
 npm run dev
 ```
 
+### Desktop regression checks
+
+Use Node.js **22.22.2** (see `.nvmrc`, matching CI) and install the locked dependencies with `npm ci`.
+
+```bash
+npm ci
+npm test
+node scripts/gen-remote-fixtures.mjs --check
+npm run build
+npm run smoke:electron
+npm run test:electron
+```
+
+- `npm test` discovers all desktop JS test files and runs them sequentially in separate Node processes; it fails on empty suites or any failed file. It does not run Electron or Flutter. Install `tmux` on POSIX to exercise real tmux scenarios; Linux CI installs and verifies it.
+- Fixture checking compares the shared SSH/tmux protocol with the committed mobile golden files without modifying them.
+- Build compiles the main, preload and renderer. Smoke starts Electron and verifies the native PTY, preload, settings backup and session list.
+- Electron E2E tests multi-file save/cancel, external file conflicts, graceful window close and restoration of two terminals. They launch with a temporary profile and synthetic files; no personal SSH sessions are used. Run after building.
+- On Linux without a display, install Xvfb, xauth and the Electron runtime libraries and run `xvfb-run -a npm run smoke:electron` and `xvfb-run -a npm run test:electron`. Do not disable the Chromium sandbox to work around missing prerequisites.
+
+Desktop CI runs on PRs and pushes to main: full JS tests on Linux, build/smoke on Linux, macOS and Windows, and E2E on Linux. Mobile CI runs the golden fixture check and Flutter analyze/tests separately. Release packaging is unchanged.
+
+### Draft recovery (desktop)
+
+Open Settings → Draft recovery. Local and SSH files are enabled independently, both off by default. SSH text is stored on this device; it may contain confidential information. Drafts are encrypted with the operating system's secure storage in the eTty profile (`eTty/drafts` inside Electron userData), never in portable settings backups. If secure storage or disk space is unavailable, new copies fail closed; manual saving remains available. Limits: 2 MiB UTF-8 per document and 50 MiB encrypted data per profile. A snapshot is attempted after one second of inactivity, or within five seconds of continuous input when the queue is free. Edits not yet confirmed may be lost. Copies expire after 30 days; a warning starts at day 27, and removal never occurs before 24 hours after the first displayed warning for that version. Open the list from Settings or the command palette; view, compare, restore to the editor, or explicitly delete a copy. Recovery does not write the original or start an SSH connection. Disable capture without deleting existing copies, or delete them separately. Deletion does not guarantee physical erasure on SSDs. The E2E suite simulates two crashes with an isolated encrypted backend double; it does not certify the OS keychain or the other platforms.
+
 ### Building
 
 ```bash

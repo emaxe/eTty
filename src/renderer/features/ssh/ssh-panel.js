@@ -12,6 +12,8 @@
  */
 import { Icons } from '../../icons.js'
 import { showToast } from '../../components/toast/toast.js'
+import { Modal } from '../../components/base/modal/modal.js'
+import { Button } from '../../components/base/button/button.js'
 import { ContextMenu } from '../../components/base/context-menu/context-menu.js'
 import { SshConnectionDialog } from './ssh-connection-dialog.js'
 import { EttyxDialog } from './ettyx-dialog.js'
@@ -74,6 +76,7 @@ export class SshPanel {
     this._menu = new ContextMenu()
     this._dialog = new SshConnectionDialog({ api })
     this._ettyxDialog = new EttyxDialog()
+    this._exportWarningModal = null
 
     this._buildDOM()
     this._bindEvents()
@@ -673,7 +676,48 @@ export class SshPanel {
       this._showToast(result?.error || 'Не удалось экспортировать подключения')
       return
     }
+    const warnings = Array.isArray(result.warnings) ? result.warnings : []
+    if (warnings.length > 0) {
+      this._showExportWarnings(result.count, warnings)
+      return
+    }
     this._showToast(`Экспортировано ${result.count} подключений`, 'success')
+  }
+
+  _showExportWarnings(count, warnings) {
+    this._exportWarningModal?.destroy()
+    const modal = new Modal({
+      title: 'Файл сохранён с предупреждениями',
+      size: 'md',
+      onClose: () => {
+        if (this._exportWarningModal === modal) this._exportWarningModal = null
+      },
+    })
+    this._exportWarningModal = modal
+
+    const text = document.createElement('div')
+    text.className = 'settings-backup-message'
+    text.textContent = `Экспортировано подключений: ${count}. Часть данных не включена в файл. Причины перечислены ниже.`
+    modal.body.appendChild(text)
+
+    const list = document.createElement('ul')
+    list.className = 'settings-backup-warnings'
+    list.style.maxHeight = '50vh'
+    list.style.overflowY = 'auto'
+    for (const warning of warnings) {
+      const item = document.createElement('li')
+      item.textContent = String(warning)
+      list.appendChild(item)
+    }
+    modal.body.appendChild(list)
+
+    const okBtn = new Button({
+      variant: 'primary',
+      label: 'Понятно',
+      onClick: () => modal.destroy(),
+    })
+    modal.footer.append(okBtn.element)
+    modal.open({ initialFocus: okBtn.element })
   }
 
   async _importConnections() {
@@ -772,6 +816,8 @@ export class SshPanel {
     this._releaseAllMasters()
     this._cleanupController?.abort()
     this._cleanupController = null
+    this._exportWarningModal?.destroy()
+    this._exportWarningModal = null
     this._menu?.destroy()
     this._menu = null
     this._dialog?.destroy()

@@ -1,0 +1,8 @@
+.editor-draft-status { background:transparent; border:0; cursor:pointer; color:var(--text-secondary); font-size:var(--font-size-xs,11px); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-left:8px; }
+.settings-category [data-draft-status] { color:var(--text-secondary); overflow-wrap:anywhere; }
+.draft-list { display:grid; gap:6px; }
+.draft-row { display:flex; align-items:flex-start; gap:8px; padding:8px; border:1px solid var(--border); border-radius:6px; overflow-wrap:anywhere; }
+.draft-row button { text-align:left; flex:1; }
+.draft-preview { width:100%; min-height:180px; max-height:42vh; resize:vertical; color:var(--text); background:var(--surface); border:1px solid var(--border); font-family:monospace; }
+.draft-notice { position:fixed; right:16px; bottom:36px; z-index:var(--z-toast,1000); background:var(--surface); color:var(--text); border:1px solid var(--border); padding:12px; box-shadow:var(--shadow-float); border-radius:8px; max-width:420px; }
+.draft-notice button { margin:6px 4px 0 0; }

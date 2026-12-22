@@ -50,7 +50,13 @@ export function registerSettingsHandlers(ipcMain, { loadSettings, saveSettings, 
       })
       const contents = settingsBackup.serializeBackupFile(payload, includeConnections ? passphrase : '')
       await writeFile(targetPath, contents, 'utf-8')
-      return { success: true, path: targetPath, themesCount, connectionsCount, warnings }
+      return {
+        success: true,
+        path: targetPath,
+        themesCount,
+        connectionsCount,
+        warnings: Array.isArray(warnings) ? warnings : [],
+      }
     } catch (e) {
       log.error('settings-handlers: failed to export backup', e.message)
       return { success: false, error: e.message }

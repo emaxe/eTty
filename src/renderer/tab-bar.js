@@ -126,22 +126,31 @@ export class TabBar {
     return tab
   }
 
-  removeTab(index) {
+  removeTab(index, { switchToSurvivor = true, closeWindowOnEmpty = true } = {}) {
     const tab = this.tabs[index]
+    if (!tab) return false
+    const wasActive = index === this.activeIndex
     tab._rendererCleanup?.()
     tab.term.dispose()
     tab.container.remove()
     tab.element.remove()
     this.tabs.splice(index, 1)
-    this.syncStore()
 
     if (this.tabs.length === 0) {
-      window.close()
-      return
+      this.activeIndex = -1
+      this.syncStore()
+      if (switchToSurvivor && closeWindowOnEmpty) window.close()
+      return true
     }
 
-    const nextIndex = Math.min(index, this.tabs.length - 1)
-    this.switchTo(nextIndex)
+    if (index < this.activeIndex) this.activeIndex--
+    else if (wasActive) this.activeIndex = -1
+    this.syncStore()
+
+    if (wasActive && switchToSurvivor) {
+      this.switchTo(Math.min(index, this.tabs.length - 1))
+    }
+    return true
   }
 
   switchTo(index) {

@@ -52,7 +52,7 @@ export function registerSshHandlers(ipcMain, { sshStore, sshSessionRegistry, ssh
   // (EttyxDialog в ssh-panel.js).
   ipcMain.handle(IPC_CHANNELS.SSH_EXPORT_CONNECTIONS, async (event, { ids, passphrase, includePrivateKeys } = {}) => {
     const result = await sshStore.exportConnectionsPayload({ ids, passphrase, includePrivateKeys })
-    if (!result.success) return result
+    if (!result.success) return { success: false, error: result.error }
 
     const win = BrowserWindow.fromWebContents(event.sender)
     const { canceled, filePath } = await dialog.showSaveDialog(win, {
@@ -64,7 +64,12 @@ export function registerSshHandlers(ipcMain, { sshStore, sshSessionRegistry, ssh
 
     try {
       await writeFile(filePath, result.fileContents, 'utf-8')
-      return { success: true, path: filePath, count: result.count }
+      return {
+        success: true,
+        path: filePath,
+        count: result.count,
+        warnings: Array.isArray(result.warnings) ? result.warnings : [],
+      }
     } catch (e) {
       log.error('ssh-handlers: failed to write .ettyx file', e.message)
       return { success: false, error: e.message }

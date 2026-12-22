@@ -10,6 +10,8 @@ export const APP_CONFIG = Object.freeze({
 
   // Debounce / batch delays (ms)
   PTY_DATA_BATCH_MS: 8,
+  // Сколько ждать завершения переключения/восстановления редактора перед сбором документов
+  EDITOR_SWITCH_STABLE_TIMEOUT_MS: 2000,
   RESIZE_OBSERVER_DEBOUNCE_MS: 150,
   FS_WATCH_DEBOUNCE_MS: 500,
   TAB_STATE_AUTO_SAVE_DEBOUNCE_MS: 500,

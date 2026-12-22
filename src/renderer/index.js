@@ -20,6 +20,7 @@ import './styles/settings.css'
 import './styles/sessions.css'
 import { SessionsDialog } from './features/sessions/sessions-dialog.js'
 import { buildSessionRows } from './features/sessions/session-rows.js'
+import { resumeSessionRow } from './features/sessions/session-resume.js'
 import './components/base/context-menu/context-menu.css'
 import './components/base/button/button.css'
 import './components/base/modal/modal.css'
@@ -32,6 +33,10 @@ import { GitPanel } from './features/git/git-panel.js'
 import { SshPanel } from './features/ssh/ssh-panel.js'
 import { SshTabOverlay } from './features/ssh/ssh-tab-overlay.js'
 import { EditorPanel } from './editor-panel.js'
+import { EditorDrafts, draftDigest } from './core/editor-drafts.js'
+import { stageDraftClose } from './core/draft-batches.js'
+import { DraftDialog } from './features/drafts/draft-dialog.js'
+import './styles/drafts.css'
 import { ProjectSearchDialog } from './project-search.js'
 import { NodeVersionDialog } from './node-version-dialog.js'
 import { ConfirmDialog } from './confirm-dialog.js'
@@ -58,6 +63,8 @@ import { EventBus } from './core/event-bus.js'
 import { StateStore } from './core/state-store.js'
 import { ElectronApiAdapter } from './core/adapters/electron-api.js'
 import { createScopedFsApi } from './core/adapters/scoped-fs-api.js'
+import { collectOwnerDocumentEntries } from './core/document-targets.js'
+import { WindowCloseGate } from './core/window-close-gate.js'
 import { AppContainer } from './core/container.js'
 import { createPathsService } from './core/paths.js'
 import { ScrollbarActivity } from './core/scrollbar-activity.js'
@@ -493,7 +500,7 @@ async function init() {
 
   const writeToPtyActive = (data) => {
     const tab = tabBar.getActive()
-    if (tab) {
+    if (tab && tab.pid != null && !tab._processExited) {
       api.ptyWrite(tab.pid, data)
       tab.term.focus()
     }
@@ -502,7 +509,7 @@ async function init() {
   /** @param {(commands: ReturnType<typeof createShellCommands>) => string} build */
   const shellCmdToPtyActive = (build) => {
     const tab = tabBar.getActive()
-    if (tab) {
+    if (tab && tab.pid != null && !tab._processExited) {
       const commands = commandsFor(tab)
       api.ptyWrite(tab.pid, commands.clearLine + build(commands))
       tab.term.focus()
@@ -513,18 +520,24 @@ async function init() {
   appStore.set('tabs', { items: [], activeIndex: -1 })
 
   // Register components in DI container
+  // Регистрация здесь (не рядом с остальными resolve('confirmDialog') ниже) — FileTree
+  // резолвится намного раньше и уже сейчас нуждается в confirmDialog для подтверждения удаления.
+  container.register('confirmDialog', () => new ConfirmDialog())
+  container.register('drafts', r=>new EditorDrafts({api:r('api'),onStatus:tab=>editorPanel?.updateDraftStatus(tab)}))
+  const drafts=container.resolve('drafts')
+  await drafts.refresh().catch(()=>{})
   container.register('editorPanel', (r) => new EditorPanel({
     panelEl: document.getElementById('editor-panel'),
     resizeHandleEl: document.getElementById('resize-handle-right'),
     eventBus: r('bus'),
     electronAPI: r('scopedApi'),
+    rawApi: r('api'),
+    confirmDialog: r('confirmDialog'),
     getActiveCwd: () => container.resolve('tabBar').getActive()?.rootPath || startCwd,
     store: r('store'),
     paths: r('paths'),
+    drafts: r('drafts'),
   }))
-  // Регистрация здесь (не рядом с остальными resolve('confirmDialog') ниже) — FileTree
-  // резолвится намного раньше и уже сейчас нуждается в confirmDialog для подтверждения удаления.
-  container.register('confirmDialog', () => new ConfirmDialog())
   container.register('fileTree', (r) => new FileTree(fileTreeContainerEl, { eventBus: r('bus'), api: r('scopedApi'), store: r('store'), confirmDialog: r('confirmDialog'), paths: r('paths') }))
 
   editorPanel = container.resolve('editorPanel')
@@ -613,13 +626,35 @@ async function init() {
   }))
   container.resolve('terminalScrollButton')
 
-  let _isSwitchingTab = false
-  bus.on('tab.switch', async ({ tab, prevTab }) => {
+  let switchQueue = []
+  let switchRunning = false
+  const switchIdleWaiters = new Set()
+
+  const notifySwitchIdle = () => {
+    if (switchRunning || switchQueue.length > 0) return
+    for (const fn of switchIdleWaiters) fn(true)
+    switchIdleWaiters.clear()
+  }
+
+  const waitForEditorStable = () => {
+    if (!switchRunning && switchQueue.length === 0) return Promise.resolve(true)
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        switchIdleWaiters.delete(waiter)
+        resolve(false)
+      }, APP_CONFIG.EDITOR_SWITCH_STABLE_TIMEOUT_MS)
+      const waiter = (ok) => {
+        clearTimeout(timer)
+        resolve(ok)
+      }
+      switchIdleWaiters.add(waiter)
+    })
+  }
+
+  async function handleTabSwitch(tab, prevTab) {
     radialMenu?.hide()
-    if (_isSwitchingTab) return
     if (settingsPage.isVisible()) return
-    _isSwitchingTab = true
-    try {
+    if (!tabBar.tabs.includes(tab)) return
     // Контекст ДО unwatchAll()/setRoot() — иначе последний fsUnwatchDir() прошлой вкладки
     // уйдёт уже в новый ctx. Для SSH без готового удалённого FS (ещё подключается/провалилось)
     // контекст не трогаем вовсе — дерево на секунду сохраняет вид прошлой вкладки, но НЕ
@@ -640,7 +675,9 @@ async function init() {
       }
       prevTab.treeExpandedDirs = fileTree.getExpandedDirs()
       prevTab.treeScrollTop = fileTree.getScrollTop()
+      editorPanel.setOwner(prevTab)
       prevTab.editorState = editorPanel.suspendState()
+      editorPanel.setOwner(null)
       prevTab.gitPanelVisible = gitPanel.isVisible()
     }
     // Скрыть git-панель без side-effects перед переключением
@@ -650,15 +687,24 @@ async function init() {
     }
     if (nextCtx && (tab.rootPath !== fileTree.getCwd() || !fileTree.isSameContext(nextCtx))) {
       await fileTree.setRoot(tab.rootPath, nextCtx)
+      if (!tabBar.tabs.includes(tab)) return
       api.fsSetRoot(tab.rootPath, nextCtx)
     } else if (nextCtx) {
       fileTree.collapseAll()
     }
     if (tab.treeExpandedDirs && tab.treeExpandedDirs.size > 0) {
       await fileTree.restoreExpandedDirs(tab.treeExpandedDirs)
+      if (!tabBar.tabs.includes(tab)) return
     }
     fileTree.setScrollTop(tab.treeScrollTop || 0)
+    // Отложенный обработчик не должен восстанавливать удалённую цель.
+    if (!tabBar.tabs.includes(tab)) return
     await editorPanel.restoreState(tab.editorState || null)
+    if (!tabBar.tabs.includes(tab)) {
+      editorPanel.discardOwnerDocuments(tab)
+      return
+    }
+    editorPanel.setOwner(tab)
     // Восстановить git-панель если она была открыта на этой вкладке
     if (tab.gitPanelVisible) {
       openGitPanelForTab(tab)
@@ -683,9 +729,29 @@ async function init() {
     if (!isRestoringTabs && tab.ssh && tab.pid == null && !tab._sshEverConnected && !tab._sshConnecting) {
       connectSshTab(tab)
     }
+  }
+
+  async function runTabSwitchQueue() {
+    if (switchRunning) return
+    switchRunning = true
+    try {
+      while (switchQueue.length > 0) {
+        const { tab, prevTab } = switchQueue.shift()
+        try {
+          await handleTabSwitch(tab, prevTab)
+        } catch (e) {
+          console.error('[tab.switch] Failed to switch', e)
+        }
+      }
     } finally {
-      _isSwitchingTab = false
+      switchRunning = false
+      notifySwitchIdle()
     }
+  }
+
+  bus.on('tab.switch', ({ tab, prevTab }) => {
+    switchQueue.push({ tab, prevTab })
+    if (!switchRunning) runTabSwitchQueue()
   })
 
   /**
@@ -718,7 +784,7 @@ async function init() {
   }
 
   bus.on('tab.add', async (payload) => {
-    if (settingsPage.isVisible()) return
+    if (settingsPage.isVisible() || rendererCloseLocked) return
     const active = tabBar.getActive()
     const cwd = active ? active.rootPath : startCwd
     // Активная SSH-вкладка + "+" → новая вкладка того же подключения (REQ: наследование SSH).
@@ -761,7 +827,7 @@ async function init() {
   // ПКМ по «+»: локальная вкладка или новая вкладка выбранного SSH-подключения
   const addTabMenu = new ContextMenu()
   bus.on('tab.add.menu', ({ x, y }) => {
-    if (settingsPage.isVisible()) return
+    if (settingsPage.isVisible() || rendererCloseLocked) return
     const items = [{ label: 'Локальная вкладка', action: () => bus.emit('tab.add', { local: true }) }]
     const connections = sshPanel.getConnections()
     if (connections.length > 0) {
@@ -786,7 +852,7 @@ async function init() {
    */
   const pendingSessionTabs = new Set()
   bus.on('ssh.connect', async ({ connectionId, persistence, sessionName, knownSessionNames, forceNew, resumeOnly = false }) => {
-    if (settingsPage.isVisible()) return
+    if (settingsPage.isVisible() || rendererCloseLocked) return
     const connection = sshPanel.getConnection(connectionId)
     if (!connection) return
     // Уже открытая живая вкладка этой же (или дефолтной) сессии — переключаемся на неё вместо
@@ -848,69 +914,230 @@ async function init() {
   // Регистрация вынесена выше (см. рядом с fileTree) — здесь просто резолвим тот же singleton.
   const confirmDialog = container.resolve('confirmDialog')
 
-  // Закрывает конкретную вкладку (по ссылке — устойчиво к сдвигу индексов
-  // при закрытии нескольких вкладок подряд): cleanup + удаление из TabBar + kill PTY.
-  const closeTabByRef = (tab) => {
-    const index = tabBar.tabs.indexOf(tab)
-    if (index < 0) return
+  const ownerLabel = (owner) => owner?.ssh?.label || owner?.folderName || 'Локальный терминал'
+
+  /** Проверка несохранённых документов перед импортом/откатом настроек с перезапуском. */
+  async function getUnsavedDocumentsForRestart() {
+    if (!(await waitForEditorStable())) {
+      return { ok: false, documents: [], error: 'Дождитесь завершения переключения вкладок и повторите.' }
+    }
+    const terminalTabs = [...tabBar.tabs]
+    const entries = collectOwnerDocumentEntries({
+      terminalTabs,
+      activeEditorOwner: editorPanel.getOwner(),
+      liveTabs: editorPanel.getLiveTabs(),
+      getDetachedTabs: owner => owner.editorState?._detachedTabs,
+    })
+    const dirty = entries.filter(e => e.tab.modified)
+    if (dirty.length === 0) return { ok: true, documents: [] }
+    const paths = container.resolve('paths').current()
+    return {
+      ok: false,
+      documents: dirty.map(e => {
+        const name = paths.basename(e.filePath)
+        return `${name} — ${ownerLabel(e.owner)}: ${e.filePath}`
+      }),
+    }
+  }
+
+  let terminalCloseInProgress = false
+  let pendingTerminalCloseTargets = null
+  const windowCloseGate = new WindowCloseGate()
+  let rendererCloseLocked = false
+  let rendererClosePreparing = false
+  const syncCloseGateFlags = () => {
+    rendererCloseLocked = windowCloseGate.locked
+    rendererClosePreparing = windowCloseGate.preparing
+  }
+
+  const detachTabTerminalHandlers = (tab) => {
+    try { tab._keyboardHandler?.detach?.() } catch { /* detached */ }
+    try { tab._wheelHandler?.detach?.() } catch { /* detached */ }
+    try { tab._imagePaste?.detach?.() } catch { /* detached */ }
+    try { tab._oscHandler?.detach?.() } catch { /* detached */ }
+    try { tab._radialGesture?.detach?.() } catch { /* detached */ }
+  }
+
+  const markExitedLocalTab = (tab, exitCode) => {
+    tab._processExited = true
+    tab._exitCode = exitCode
+    detachTabTerminalHandlers(tab)
+    if (tab.pid != null) {
+      tab.pid = null
+      tabBar.syncStore()
+    }
+    if (tab.isBusy) {
+      tab.isBusy = false
+      tab._busyOptimistic = false
+      tab.activeAgentId = null
+      syncStatusBarTerminalState()
+      updateNavButtons()
+    }
+  }
+
+  const destroyTerminalTabResources = (tab) => {
     if (tab._writeRaf) {
       cancelAnimationFrame(tab._writeRaf)
       tab._writeRaf = null
       tab._writeBuffer = null
     }
-    if (tab.editorState?._detachedTabs) {
-      for (const [, etab] of tab.editorState._detachedTabs) {
-        etab.view.destroy()
-      }
+    detachTabTerminalHandlers(tab)
+    if (rendererCloseLocked) {
+      // Закрытие уже согласовано в рамках выхода — владелец очищается ниже.
     }
+    for(const entry of collectOwnerDocumentEntries({terminalTabs:[tab],activeEditorOwner:editorPanel.getOwner(),liveTabs:editorPanel.getLiveTabs()}))drafts.close(entry.tab,false)
+    editorPanel.discardOwnerDocuments(tab)
     tab._sshOverlay?.destroy()
-    tab._radialGesture?.detach()
-    tabBar.removeTab(index)
-    if (tab.pid != null) api.ptyKill(tab.pid)
-    // Закрытие tmux-вкладки = detach: панели не ждать полла, чтобы погасить индикатор «подключена».
-    // pty:exit для этой вкладки уже не найдёт (удалена выше) — второго события не будет.
-    if (tab.pid != null && tab._sshPersistent && tab.ssh) bus.emit('ssh.session.activity', { connectionId: tab.ssh.connectionId })
+    tab._sshOverlay = null
   }
 
-  // Низкоуровневый исполнитель закрытия (без подтверждения) — на случай прочих эмитентов.
-  bus.on('tab.close', ({ index }) => {
-    if (settingsPage.isVisible()) return
-    const tab = tabBar.tabs[index]
-    if (tab) closeTabByRef(tab)
-  })
+  // Низкоуровневое удаление уже согласованных вкладок. Не эмитит события закрытия.
+  const removeTerminalTabsNow = (targets, { killPty = true, closeWindowOnEmpty = true } = {}) => {
+    const liveTargets = targets.filter(t => tabBar.tabs.includes(t))
+    if (liveTargets.length === 0) return false
+    const activeBefore = tabBar.getActive()
+    const activeWasTarget = liveTargets.includes(activeBefore)
+    const firstIndex = Math.min(...liveTargets.map(t => tabBar.tabs.indexOf(t)).filter(i => i >= 0))
+    const ptyInfo = new Map()
 
-  // Пользовательские пути закрытия («×», контекстное меню) идут сюда: если среди
-  // закрываемых вкладок есть вкладка с активным процессом (tab.isBusy) — запрашиваем
-  // подтверждение перед тем, как убить PTY.
-  bus.on('tab.close.request', async ({ index, tabs } = {}) => {
-    if (settingsPage.isVisible()) return
-    const targets = (tabs && tabs.length ? tabs : [tabBar.tabs[index]]).filter(Boolean)
-    if (targets.length === 0) return
-
-    // Персистентная (tmux) SSH-вкладка не подтверждается: закрытие — это detach, а не kill
-    // (см. план, Этап 3), процесс на сервере не убивается, предупреждение вводило бы в заблуждение.
-    const busyTabs = targets.filter(t => t.isBusy && !t._sshPersistent)
-    if (busyTabs.length > 0) {
-      let message
-      if (targets.length === 1) {
-        const agentLabel = SUPPORTED_AGENTS.find(a => a.id === targets[0].activeAgentId)?.label
-        message = agentLabel
-          ? `В этой вкладке выполняется активный процесс (${agentLabel}). Закрыть вкладку?`
-          : 'В этой вкладке выполняется активный процесс. Закрыть вкладку?'
-      } else {
-        message = `Среди закрываемых вкладок ${busyTabs.length} с активным процессом. Закрыть всё равно?`
+    for (const tab of liveTargets) {
+      const idx = tabBar.tabs.indexOf(tab)
+      if (idx < 0) continue
+      const pid = killPty && !tab._ptyKilled ? tab.pid : null
+      if (pid != null) {
+        tab._ptyKilled = true
+        tab.pid = null
+        ptyInfo.set(tab, { pid, persistent: !!(tab._sshPersistent && tab.ssh), connectionId: tab.ssh?.connectionId })
       }
-      const confirmed = await confirmDialog.open({
-        title: targets.length === 1 ? 'Закрыть вкладку?' : 'Закрыть вкладки?',
-        message,
-      })
-      if (!confirmed) {
-        focusActiveTerminal()
-        return
-      }
+      destroyTerminalTabResources(tab)
+      tabBar.removeTab(idx, { switchToSurvivor: false, closeWindowOnEmpty: false })
     }
 
-    for (const tab of targets) closeTabByRef(tab)
+    for (const [tab, info] of ptyInfo) {
+      api.ptyKill(info.pid)
+      if (info.persistent) bus.emit('ssh.session.activity', { connectionId: info.connectionId })
+    }
+
+    if (tabBar.tabs.length === 0) {
+      if (closeWindowOnEmpty) window.close()
+      return true
+    }
+    if (activeWasTarget) {
+      const survivorIndex = Math.min(firstIndex, tabBar.tabs.length - 1)
+      tabBar.switchTo(survivorIndex)
+    }
+    return true
+  }
+
+  const requestCloseTabs = async (payload = {}) => {
+    if (settingsPage.isVisible()) return false
+    if (rendererCloseLocked || rendererClosePreparing || terminalCloseInProgress) return false
+
+    const rawTargets = Array.isArray(payload.tabs) && payload.tabs.length
+      ? payload.tabs
+      : payload.tab
+        ? [payload.tab]
+        : payload.index != null
+          ? [tabBar.tabs[payload.index]]
+          : []
+    const seen = new Set()
+    const targets = []
+    for (const tab of rawTargets) {
+      if (!tab || seen.has(tab)) continue
+      if (!tabBar.tabs.includes(tab)) continue
+      seen.add(tab)
+      targets.push(tab)
+    }
+    if (targets.length === 0) return false
+
+    terminalCloseInProgress = true
+    pendingTerminalCloseTargets = new Set(targets)
+    try {
+      // Персистентная (tmux) SSH-вкладка не подтверждается: закрытие — это detach, а не kill.
+      const busyTabs = targets.filter(t => t.isBusy && !t._sshPersistent)
+      if (busyTabs.length > 0) {
+        let message
+        if (targets.length === 1) {
+          const agentLabel = SUPPORTED_AGENTS.find(a => a.id === targets[0].activeAgentId)?.label
+          message = agentLabel
+            ? `В этой вкладке выполняется активный процесс (${agentLabel}). Закрыть вкладку?`
+            : 'В этой вкладке выполняется активный процесс. Закрыть вкладку?'
+        } else {
+          message = `Среди закрываемых вкладок ${busyTabs.length} с активным процессом. Закрыть всё равно?`
+        }
+        const confirmed = await confirmDialog.open({
+          title: targets.length === 1 ? 'Закрыть вкладку?' : 'Закрыть вкладки?',
+          message,
+        })
+        if (!confirmed) {
+          focusActiveTerminal()
+          return false
+        }
+      }
+
+      const stable = await waitForEditorStable()
+      if (!stable) {
+        focusActiveTerminal()
+        return false
+      }
+      const liveTargets = targets.filter(t => tabBar.tabs.includes(t))
+      if (liveTargets.length === 0) return false
+
+      const collectEntries = () => collectOwnerDocumentEntries({
+        terminalTabs: liveTargets,
+        activeEditorOwner: editorPanel.getOwner(),
+        liveTabs: editorPanel.getLiveTabs(),
+        getDetachedTabs: owner => owner.editorState?._detachedTabs,
+      })
+      const entries = collectEntries()
+      const snapshots = entries.length > 0
+        ? editorPanel.createCloseSnapshots(entries, {
+            getOwnerLabel: ownerLabel,
+            isOwnerAlive: owner => tabBar.tabs.includes(owner),
+          })
+        : []
+      const compositionCurrent = () => {
+        if (!liveTargets.every(t => tabBar.tabs.includes(t))) return false
+        const now = collectEntries()
+        if (now.length !== entries.length) return false
+        const byTab = new Map(entries.map(e => [e.tab, e]))
+        return now.every(e => {
+          const prev = byTab.get(e.tab)
+          return !!prev && prev.owner === e.owner && prev.filePath === e.filePath
+        })
+      }
+      if (!compositionCurrent()) return false
+
+      if (snapshots.length > 0) {
+        const result = await editorPanel.prepareCloseSnapshots(snapshots, { compositionCurrent })
+        if (!result.ok) {
+          focusActiveTerminal()
+          return false
+        }
+        if (!snapshots.every(s => s.isCurrent()) || !compositionCurrent()) {
+          focusActiveTerminal()
+          return false
+        }
+      }
+
+      // Все решения приняты и версии актуальны — удаляем синхронно, без await до удаления.
+      for(const entry of entries)drafts.close(entry.tab,true)
+      return removeTerminalTabsNow(liveTargets)
+    } finally {
+      terminalCloseInProgress = false
+      pendingTerminalCloseTargets = null
+    }
+  }
+
+  // Низкоуровневое событие и пользовательский запрос идут в одну подготовку закрытия.
+  bus.on('tab.close', (payload = {}) => {
+    if (settingsPage.isVisible()) return
+    return requestCloseTabs(payload)
+  })
+
+  bus.on('tab.close.request', (payload = {}) => {
+    if (settingsPage.isVisible()) return
+    return requestCloseTabs(payload)
   })
 
   // Страница настроек
@@ -922,7 +1149,9 @@ async function init() {
       focusActiveTerminal()
     },
     api: r('api'),
-    confirmDialog: r('confirmDialog')
+    confirmDialog: r('confirmDialog'),
+    checkRestartReady: () => getUnsavedDocumentsForRestart(),
+    drafts: r('drafts'),
   }))
   const settingsPage = container.resolve('settingsPage')
   await settingsPage.init()
@@ -1057,7 +1286,7 @@ async function init() {
 
   const launchAgentInActiveTab = (agentId) => {
     const tab = tabBar.getActive()
-    if (!tab || tab.isBusy) return
+    if (!tab || tab.isBusy || tab.pid == null || tab._processExited) return
 
     const command = buildAgentCommand(agentCommands.get(agentId), commandsFor(tab))
     if (!command) return
@@ -1113,7 +1342,7 @@ async function init() {
   /** Быстрый ответ агента: вставка в активный терминал как bracketed paste (без Enter). */
   const sendQuickReply = (cmd) => {
     const tab = tabBar.getActive()
-    if (!tab) return
+    if (!tab || tab.pid == null || tab._processExited) return
     tab.term.focus()
     api.ptyWrite(tab.pid, `\x1b[200~${cmd + ''}\x1b[201~`)
   }
@@ -1342,7 +1571,7 @@ async function init() {
   })
   bus.on('editor.sendToTerminal', (lineRef) => {
     const tab = tabBar.getActive()
-    if (tab) {
+    if (tab && tab.pid != null && !tab._processExited) {
       api.ptyWrite(tab.pid, '\x1b[200~' + lineRef + '\x1b[201~')
     }
   })
@@ -1352,7 +1581,7 @@ async function init() {
     const tab = tabBar.getActive()
     if (!tab) return
     const build = (commands) => commands[intent.type](intent.path, intent.name)
-    if (tab.isBusy) {
+    if (tab.isBusy || tab.pid == null || tab._processExited) {
       const tabData = await createTab(api, tab.rootPath || startCwd)
       const newTab = tabBar.addTab(tabData)
       newTab.isBusy = false
@@ -1368,7 +1597,7 @@ async function init() {
   })
   bus.on('filetree.inject', (path) => {
     const tab = tabBar.getActive()
-    if (tab) {
+    if (tab && tab.pid != null && !tab._processExited) {
       api.ptyWrite(tab.pid, '\x1b[200~' + path + '\x1b[201~')
       tab.term.focus()
     }
@@ -1376,8 +1605,12 @@ async function init() {
   bus.on('terminal.focus', () => {
     tabBar.getActive()?.term.focus()
   })
-  bus.on('filetree.openFile', (path) => editorPanel.openFile(path))
+  bus.on('filetree.openFile', (path) => {
+    if (rendererCloseLocked) return
+    editorPanel.openFile(path)
+  })
   bus.on('filetree.runInNewTab', async (path) => {
+    if (rendererCloseLocked) return
     const tabData = await createTab(api, tabBar.getActive()?.rootPath || startCwd)
     const tab = tabBar.addTab(tabData)
     tab.isBusy = false
@@ -1568,10 +1801,28 @@ async function init() {
     const index = tabBar.tabs.findIndex(t => t.pid === pid)
     if (index >= 0) {
       const tab = tabBar.tabs[index]
+      if(tab.ssh)drafts.disconnect(tab)
       if (tab._writeRaf) {
         cancelAnimationFrame(tab._writeRaf)
         tab._writeRaf = null
         tab._writeBuffer = null
+      }
+      // Процесс завершился во время согласования закрытия: не запускаем авто-реконнект
+      // и не создаём новый PID, который затем можно было бы убить в обход решения.
+      if (tab.ssh && (pendingTerminalCloseTargets?.has(tab) || rendererCloseLocked)) {
+        tab.pid = null
+        tab._sshFsAvailable = false
+        tab._processExited = true
+        tab._exitCode = exitCode
+        if (tab._sshHookDetectTimer) {
+          clearTimeout(tab._sshHookDetectTimer)
+          tab._sshHookDetectTimer = null
+        }
+        tabBar.syncStore()
+        if (tab._sshPersistent) bus.emit('ssh.session.activity', { connectionId: tab.ssh.connectionId })
+        if (!tab._sshOverlay) tab._sshOverlay = new SshTabOverlay(tab.container)
+        tab._sshOverlay.showError(tab.ssh.label, exitCode, () => connectSshTab(tab))
+        return
       }
       // SSH-сессия: не закрываем вкладку, показываем ошибку с возможностью переподключиться
       if (tab.ssh) {
@@ -1641,7 +1892,16 @@ async function init() {
         tab._sshOverlay.showError(tab.ssh.label, exitCode, () => connectSshTab(tab))
         return
       }
-      tabBar.removeTab(index)
+      // Локальный shell завершился. Если есть несохранённые правки (или вкладка ждёт
+      // решения о закрытии) — не удаляем её в обход решения: помечаем процесс завершённым,
+      // пользователь может сохранить файл и закрыть вкладку вручную.
+      const pendingClose = pendingTerminalCloseTargets?.has(tab)
+      if (pendingClose || rendererCloseLocked || editorPanel.hasModifiedDocumentsForOwner(tab)) {
+        markExitedLocalTab(tab, exitCode)
+        return
+      }
+      markExitedLocalTab(tab, exitCode)
+      removeTerminalTabsNow([tab])
     }
   })
 
@@ -1931,13 +2191,15 @@ async function init() {
   function setupTabHandlers(tab) {
     attachPidHandlers(tab)
 
-    // Terminal → PTY data
+    // Terminal → PTY data (мёртвый/завершённый shell не принимает ввод)
     tab.term.onData((data) => {
+      if (tab.pid == null || tab._processExited) return
       api.ptyWrite(tab.pid, data)
     })
 
     // Terminal → PTY resize
     tab.term.onResize(({ cols, rows }) => {
+      if (tab.pid == null || tab._processExited) return
       api.ptyResize(tab.pid, cols, rows)
     })
 
@@ -2088,6 +2350,131 @@ async function init() {
     return tabs
   }
 
+  let rendererClosePrevTabBarDisabled = null
+
+  const restoreRendererCloseUi = () => {
+    if (tabBar) tabBar.disabled = !!rendererClosePrevTabBarDisabled
+    rendererClosePrevTabBarDisabled = null
+    editorPanel?.setEditingLocked(false)
+  }
+
+  const grantRendererCloseLock = (requestId) => {
+    if (!windowCloseGate.grantLock(requestId)) {
+      syncCloseGateFlags()
+      return false
+    }
+    rendererClosePrevTabBarDisabled = tabBar ? !!tabBar.disabled : false
+    if (tabBar) tabBar.disabled = true
+    editorPanel?.setEditingLocked(true)
+    syncCloseGateFlags()
+    return true
+  }
+
+  const releaseRendererCloseLock = (requestId) => {
+    const released = windowCloseGate.releaseLock(requestId)
+    if (!released) {
+      syncCloseGateFlags()
+      return false
+    }
+    restoreRendererCloseUi()
+    drafts.resume()
+    syncCloseGateFlags()
+    return true
+  }
+
+  const cancelRendererClose = (requestId) => {
+    const released = windowCloseGate.cancel(requestId)
+    if (released) restoreRendererCloseUi()
+    syncCloseGateFlags()
+    return released
+  }
+
+  // Узкая функция подготовки выхода: main вызывает её статическим выражением с
+  // внутренним числовым id запроса (как __exportTabState) до финального закрытия.
+  window.__prepareWindowClose = async (requestId) => {
+    const id = windowCloseGate.begin(requestId)
+    if (id == null) {
+      syncCloseGateFlags()
+      return false
+    }
+    syncCloseGateFlags()
+    if (terminalCloseInProgress) {
+      windowCloseGate.finishPreparing(id)
+      syncCloseGateFlags()
+      return false
+    }
+    try {
+      if (!(await waitForEditorStable())) return false
+      if (!windowCloseGate.isCurrent(id)) return false
+      if (terminalCloseInProgress) return false
+
+      const terminalTabs = [...tabBar.tabs]
+      const collectEntries = () => collectOwnerDocumentEntries({
+        terminalTabs,
+        activeEditorOwner: editorPanel.getOwner(),
+        liveTabs: editorPanel.getLiveTabs(),
+        getDetachedTabs: owner => owner.editorState?._detachedTabs,
+      })
+      const entries = collectEntries()
+      const snapshots = entries.length > 0
+        ? editorPanel.createCloseSnapshots(entries, {
+            getOwnerLabel: ownerLabel,
+            isOwnerAlive: owner => tabBar.tabs.includes(owner),
+          })
+        : []
+      const compositionCurrent = () => {
+        const nowTabs = tabBar.tabs
+        if (nowTabs.length !== terminalTabs.length) return false
+        if (!terminalTabs.every((tab, i) => nowTabs[i] === tab)) return false
+        const now = collectEntries()
+        if (now.length !== entries.length) return false
+        const byTab = new Map(entries.map(e => [e.tab, e]))
+        return now.every(e => {
+          const prev = byTab.get(e.tab)
+          return !!prev && prev.owner === e.owner && prev.filePath === e.filePath
+        })
+      }
+      if (!compositionCurrent()) return false
+
+      let discard=false
+      if (snapshots.length > 0) {
+        const result = await editorPanel.prepareCloseSnapshots(snapshots, { compositionCurrent })
+        discard=result.action==='discard'
+        if (!windowCloseGate.isCurrent(id)) return false
+        if (!result.ok) return false
+        if (!snapshots.every(s => s.isCurrent()) || !compositionCurrent()) return false
+      }
+      if (!windowCloseGate.isCurrent(id)) return false
+      // Права на закрытие выданы: до фактического закрытия блокируем правки/новые документы.
+      if(!grantRendererCloseLock(id))return false
+      if(discard){
+        const items=await drafts.settle(entries.map(e=>e.tab))
+        if(!windowCloseGate.isCurrent(id)||!compositionCurrent()||!snapshots.every(s=>s.isCurrent())){releaseRendererCloseLock(id);return false}
+        const staged = await stageDraftClose(api, id, items, () => windowCloseGate.isCurrent(id) && compositionCurrent() && snapshots.every(s => s.isCurrent()))
+        if (!staged.ok) {
+          releaseRendererCloseLock(id)
+          showToast('Не удалось подготовить очистку черновиков', 'error')
+          return false
+        }
+      }
+      return true
+    } catch {
+      releaseRendererCloseLock(id)
+      return false
+    } finally {
+      windowCloseGate.finishPreparing(id)
+      syncCloseGateFlags()
+    }
+  }
+
+  window.__releaseWindowClose = (requestId) => {
+    releaseRendererCloseLock(requestId)
+  }
+
+  window.__cancelWindowClose = (requestId) => {
+    cancelRendererClose(requestId)
+  }
+
   // Auto-save tab state on changes + periodic flush
   let autoSaveTimeout = null
   let lastAutoSaveAt = 0
@@ -2132,7 +2519,9 @@ async function init() {
     clearInterval(autoSaveInterval)
     if (autoSaveTimeout) {
       clearTimeout(autoSaveTimeout)
-      flushAutoSave()
+      autoSaveTimeout = null
+      // После согласованного выхода main уже сохранил состояние один раз.
+      if (!rendererCloseLocked) flushAutoSave()
     }
   })
 
@@ -2201,6 +2590,7 @@ async function init() {
         if (tabBar.activeIndex > i) tabBar.activeIndex--
       }
       tabBar.switchTo(tabBar.activeIndex)
+      await waitForEditorStable()
     } finally {
       isRestoringTabs = false
     }
@@ -2257,6 +2647,7 @@ async function init() {
             if (savedTabs[i].isActive) activeIndex = i
           }
           if (savedTabs.length > 0) tabBar.switchTo(activeIndex)
+          await waitForEditorStable()
         } finally {
           isRestoringTabs = false
         }
@@ -2369,24 +2760,84 @@ async function init() {
   })
   sessionsRailButton.addEventListener('click', showSessions)
   const unsubscribeSessionResume = bus.on('sessions.resume', row => {
-    if (row.tabId) {
-      const tab = tabBar.tabs.find(t => t.tabId === row.tabId)
-      if (!tab) { showToast('Эта вкладка уже закрыта', 'error'); return }
-      tabBar.switchTo(tabBar.tabs.indexOf(tab))
-      if (tab.ssh && tab.pid == null && !tab._sshConnecting) connectSshTab(tab)
-      else tab.term.focus()
-    } else {
-      bus.emit('ssh.connect', { connectionId: row.connectionId, persistence: 'tmux', sessionName: row.sessionName, resumeOnly: true })
-    }
+    resumeSessionRow(row, {
+      tabs: tabBar.tabs,
+      switchTo: (index) => tabBar.switchTo(index),
+      connectSshTab: (tab) => { connectSshTab(tab) },
+      connectSsh: (payload) => bus.emit('ssh.connect', payload),
+      focusTerminal: (tab) => { tab?.term?.focus?.() },
+      notify: (message) => showToast(message, 'error'),
+      refreshList: () => bus.emit('sessions.refresh'),
+    })
   })
 
   // — Командная палитра: реестр команд приложения —
   const commandRegistry = new CommandRegistry()
+  const candidateContext=owner=>owner.ssh?{kind:'ssh',sessionId:owner.pid}:{kind:'local'}
+  const resourceMatches=(a,b)=>a&&b&&JSON.stringify(a)===JSON.stringify(b)
+  async function draftCandidates(entry){
+    const found=[]
+    for(const owner of tabBar.tabs){
+      if(!owner.pid||Boolean(owner.ssh)!==(entry.resource.kind==='ssh')||(owner.ssh&&owner._sshFsAvailable!==true))continue
+      const result=await api.draftContext({kind:entry.resource.kind,pid:owner.pid,path:entry.resource.path})
+      if(result.ok&&resourceMatches(result.resource,entry.resource))found.push(owner)
+    }
+    return found
+  }
+  async function prepareDraft(entry,choice=null){
+    const fail=(error)=>({ok:false,error})
+    if(drafts.has(entry.id))return fail('Этот черновик уже связан с открытым редактором.')
+    const candidates=await draftCandidates(entry)
+    if(!candidates.length)return fail('Оригинал недоступен. Откройте подходящий терминал или подключитесь самостоятельно. Текст черновика остаётся доступен.')
+    if(choice===null&&candidates.length>1)return {ok:true,choices:candidates.map(t=>({id:t.tabId,label:t.folderName||t.ssh?.label||'Терминал'}))}
+    const owner=choice===null?candidates[0]:candidates.find(t=>t.tabId===choice)
+    if(!owner)return fail('Вкладка изменилась. Повторите сравнение.')
+    const path=entry.resource.path,pid=owner.pid,ctx=candidateContext(owner)
+    const map=owner===editorPanel.getOwner()?editorPanel.getLiveTabs():owner.editorState?._detachedTabs
+    const tab=map?.get(path),doc=tab?.view?.state?.doc
+    const dirty=!!(tab?.modified||tab?.baseUncertain||tab&&editorPanel._saveController.isSaving(tab))
+    const ret=await Promise.all([api.fsReadFile(path,ctx),api.fsStatFile(path,ctx)])
+    if(!ret[0]?.success||!ret[1]?.success||owner.pid!==pid||!tabBar.tabs.includes(owner))return fail('Не удалось прочитать оригинал. Черновик сохранён.')
+    const original=ret[0].content
+    const text=dirty?doc.toString():original
+    const digest=await draftDigest(original)
+    return {ok:true,owner,pid,tab,doc,dirty,path,original,text,mtime:ret[1].mtimeMs,digest,matches:!dirty&&digest===await draftDigest(entry.text),sameBase:!dirty&&entry.baseDigest===digest}
+  }
+  async function applyDraft(entry,view,isCurrent=()=>true){
+    const failure={ok:false,error:'Контекст или файл изменился. Повторите сравнение.'}
+    if(!isCurrent())return failure
+    if(settingsPage.isVisible())settingsPage.hide()
+    const fresh=await prepareDraft(entry,view.owner.tabId)
+    if(!isCurrent()||!fresh.ok||fresh.dirty||fresh.matches||fresh.digest!==view.digest||fresh.owner!==view.owner||fresh.pid!==view.pid||fresh.tab!==view.tab||fresh.doc!==view.doc)return failure
+    const owner=fresh.owner
+    if(tabBar.getActive()!==owner)tabBar.switchTo(tabBar.tabs.indexOf(owner))
+    if(!await waitForEditorStable()||!isCurrent()||tabBar.getActive()!==owner||owner.pid!==fresh.pid||editorPanel.getOwner()!==owner)return failure
+    await editorPanel.openFile(entry.resource.path)
+    if(!isCurrent()||tabBar.getActive()!==owner||owner.pid!==fresh.pid||editorPanel.getOwner()!==owner)return failure
+    const tab=editorPanel.getLiveTabs().get(entry.resource.path)
+    if(!tab||tab.modified||tab.baseUncertain||editorPanel._saveController.isSaving(tab))return failure
+    const doc=tab.view.state.doc
+    const current=await prepareDraft(entry,owner.tabId)
+    if(!isCurrent()||!current.ok||current.dirty||current.digest!==fresh.digest||current.tab!==tab||current.doc!==doc||tab.view.state.doc!==doc)return failure
+    const latest=await api.draftOpen({id:entry.id,revision:entry.revision})
+    if(!isCurrent()||!latest.ok||latest.entry.text!==entry.text||tab.view.state.doc!==doc||!editorPanel._isDocumentOwned(owner,entry.resource.path,tab))return failure
+    const adopted=await drafts.adopt(owner,entry.resource.path,tab,entry)
+    if(!adopted)return failure
+    if(!isCurrent()||tab.view.state.doc!==doc||owner.pid!==fresh.pid||!editorPanel._isDocumentOwned(owner,entry.resource.path,tab)){drafts.cancelAdopt(tab,entry);return failure}
+    editorPanel.applyRecoveredText(tab,current.original,current.mtime,entry.text)
+    drafts.adopted(tab)
+    if(!drafts.consent[entry.resource.kind])showToast('Защита выключена: новые изменения не будут копироваться','info')
+    return {ok:true}
+  }
+  const draftDialog=new DraftDialog({api,drafts,prepare:prepareDraft,apply:applyDraft})
+  bus.on('drafts.show',()=>void draftDialog.open())
+  void draftDialog.poll()
   const overlayOpen = () => settingsPage.isVisible() || gitPanel.isVisible()
   const toggleStore = (key) => () => appStore.set(key, !appStore.get(key))
   const registerCommands = (commands) => commands.forEach(c => commandRegistry.register(c))
 
   registerCommands([
+    { id:'view.drafts',group:'Вкладки',title:'Восстановить черновики',keywords:['черновик','восстановление'],run:()=>void draftDialog.open() },
     { id: 'view.sessions', group: 'Вкладки', title: 'Мои сессии', keywords: ['tmux', 'SSH', 'проекты', 'агенты'], when: () => !overlayOpen(), run: showSessions },
     { id: 'view.toggle-sidebar', group: 'Вид', title: 'Показать/скрыть файлы', keywords: ['дерево', 'боковая панель'], when: () => !overlayOpen(), run: toggleStore('ui.sidebarVisible') },
     { id: 'view.toggle-editor', group: 'Вид', title: 'Показать/скрыть редактор', hotkey: HOTKEYS.toggleEditor, when: () => !overlayOpen(), run: toggleStore('ui.editorVisible') },
@@ -2703,6 +3154,7 @@ async function init() {
     activityRail.destroy()
     sessionsRailButton.removeEventListener('click', showSessions)
     unsubscribeSessionResume()
+    draftDialog.destroy()
     sessionsDialog.destroy()
     commandPalette.destroy()
     clearTimeout(resizeDebounceTimer)

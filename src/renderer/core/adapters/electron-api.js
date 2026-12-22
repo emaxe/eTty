@@ -57,6 +57,18 @@ export class ElectronApiAdapter {
   onMaximizedChange(fn) { return this._on('maximizedChange', fn) }
 
   // — Settings —
+  draftStatus(input) { return this._api.draftStatus(input) }
+  draftConsent(input) { return this._api.draftConsent(input) }
+  draftBind(input) { return this._api.draftBind(input) }
+  draftContext(input) { return this._api.draftContext(input) }
+  draftRelease(input) { return this._api.draftRelease(input) }
+  draftClaim(input) { return this._api.draftClaim(input) }
+  draftPut(input) { return this._api.draftPut(input) }
+  draftList(input) { return this._api.draftList(input) }
+  draftOpen(input) { return this._api.draftOpen(input) }
+  draftRemove(input) { return this._api.draftRemove(input) }
+  draftStageClose(input) { return this._api.draftStageClose(input) }
+  draftWarning(input) { return this._api.draftWarning(input) }
   settingsLoad() { return this._api.settingsLoad() }
   settingsSave(config) { return this._api.settingsSave(config) }
   settingsBackupExport(opts) { return this._api.settingsBackupExport(opts) }

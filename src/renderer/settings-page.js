@@ -1,6 +1,7 @@
-import { registerModal, hasOpenModal } from './components/base/modal/modal.js'
+import { Modal, registerModal, hasOpenModal } from './components/base/modal/modal.js'
 import { Button } from './components/base/button/button.js'
 import { showToast } from './components/toast/toast.js'
+import { removeDraftCopies } from './core/draft-batches.js'
 import { formatHotkey, HOTKEYS } from './core/hotkeys.js'
 import { Icons } from './icons.js'
 import { buildQuickReplyTree, normalizeQuickReplies } from './features/quick-replies/quick-replies-model.js'
@@ -33,11 +34,14 @@ export const SUPPORTED_AGENTS = [
  * Страница настроек (overlay). Категории: оформление, дерево файлов, терминал, ИИ-агенты.
  */
 export class SettingsPage {
-  constructor({ eventBus, onClose, api, confirmDialog }) {
+  constructor({ eventBus, onClose, api, confirmDialog, checkRestartReady, drafts }) {
     this._bus = eventBus
     this._onClose = onClose
     this._api = api
     this._confirmDialog = confirmDialog
+    this._checkRestartReady = checkRestartReady
+    this._drafts=drafts
+    this._restartPending = false
     this._config = null
     this._themes = null
     this._overlay = null
@@ -46,6 +50,7 @@ export class SettingsPage {
     this._quickRepliesCategory = null
     this._backupDialog = new BackupDialog()
     this._backupBusy = false
+    this._exportWarningsModal = null
     this._agentStatusById = new Map()
     this._collapsedGroupIds = new Set()
     this._dragState = null
@@ -69,6 +74,7 @@ export class SettingsPage {
     this._overlay.classList.remove('hidden')
     document.addEventListener('keydown', this._onKeyDown)
     if (this._currentSection === 'hotkeys') this._renderHotkeys()
+    if (this._currentSection === 'drafts') void this._refreshDraftCategory()
     this._loadAgentStatus().then(() => {
       if (!document.activeElement?.classList?.contains('settings-agent-cmd-input')) {
         this._rerenderAgentsCategory()
@@ -448,6 +454,7 @@ export class SettingsPage {
     this._quickRepliesCategory = this._buildQuickRepliesCategory()
 
     this._backupCategory = this._buildBackupCategory()
+    this._draftCategory=this._buildDraftCategory()
 
     this._hotkeysEl = document.createElement('div')
     this._hotkeysEl.className = 'settings-category'
@@ -460,6 +467,7 @@ export class SettingsPage {
       { id: 'agents', title: 'ИИ-агенты', nodes: [this._agentsCategory, this._customAgentsCategory] },
       { id: 'quick-replies', title: 'Быстрые ответы', nodes: [this._quickRepliesCategory] },
       { id: 'backup', title: 'Резервная копия', nodes: [this._backupCategory] },
+      { id:'drafts',title:'Восстановление черновиков',nodes:[this._draftCategory] },
       { id: 'hotkeys', title: 'Горячие клавиши', nodes: [this._hotkeysEl] }
     ]
     this._buildShell(overlay)
@@ -574,6 +582,7 @@ export class SettingsPage {
     this._sectionTitleEl.textContent = this._sections.find(x => x.id === id).title
     this._noResultsEl.hidden = true
     if (id === 'hotkeys') this._renderHotkeys()
+    if(id==='drafts')void this._refreshDraftCategory()
   }
 
   /** Поиск по подписям строк настроек: пустой запрос возвращает обычное представление раздела. */
@@ -1678,6 +1687,65 @@ export class SettingsPage {
     this._quickRepliesCategory = next
   }
 
+  _buildDraftCategory(){
+    const controls={}
+    const rows=[]
+    for(const [kind,label] of [['local','Локальные файлы'],['ssh','Файлы по SSH']]){
+      const input=document.createElement('input')
+      input.type='checkbox';input.setAttribute('aria-label',label);input.dataset.draftKind=kind
+      controls[kind]=input;rows.push({label,control:input})
+      input.addEventListener('change',async()=>{
+        const value=input.checked;Object.values(controls).forEach(el=>el.disabled=true)
+        if(!value){this._drafts?.setConsent({...this._drafts.consent,[kind]:false})}
+        const result=await this._api.draftConsent({kind,enabled:value}).catch(()=>({ok:false}))
+        if(!result.ok)showToast('Не удалось изменить согласие на хранение','error')
+        await this._refreshDraftCategory()
+        if(result.ok&&!value){
+          const list=await this._api.draftList()
+          const items=list.items?.filter(e=>e.resource?.kind===kind)||[]
+          if(items.length){
+            const modal=new Modal({title:'Сохранённые черновики',onClose:()=>modal.destroy()})
+            modal.body.textContent='Запись отключена. Оставить '+items.length+' копий до истечения срока или удалить?'
+            const keep=new Button({label:'Оставить',onClick:()=>modal.close()})
+            let deleting = false
+            const del = new Button({ label: 'Удалить копии', onClick: async () => {
+              if (deleting) return
+              deleting = true
+              del.element.disabled = true
+              keep.element.disabled = true
+              const deleted = await removeDraftCopies(this._api, items, id => this._drafts?.invalidate(id))
+              if (!deleted.ok) {
+                const failed = deleted.results.filter(result => !result.ok).length
+                showToast('Не удалено копий: ' + failed + '. Повторите удаление оставшихся через список черновиков.', 'error')
+              }
+              modal.close()
+              await this._refreshDraftCategory()
+            } })
+            modal.footer.append(keep.element, del.element)
+            modal.open()
+          }
+        }
+      })
+    }
+    const info=document.createElement('p')
+    info.textContent='Копии текстов с сервера сохраняются на этом компьютере. В них могут быть секреты. Хранение только в защищённом хранилище, 2 МиБ на документ, 50 МиБ на профиль. Срок 30 суток, предупреждение с 27-го дня, не менее 24 часов после показа. Последние секунды ввода могут быть потеряны. Настройки согласия применяются сразу, не переносятся резервной копией.'
+    const status=document.createElement('p');status.setAttribute('role','status');status.dataset.draftStatus='true'
+    const manage=new Button({label:'Управлять черновиками',onClick:()=>this._bus.emit('drafts.show')})
+    const retry=new Button({label:'Повторить проверку',onClick:()=>this._refreshDraftCategory()})
+    const node=this._buildCategory('Защищённое хранение',rows)
+    node.append(info,status,manage.element,retry.element)
+    this._draftControls=controls;this._draftInfo=status
+    return node
+  }
+
+  async _refreshDraftCategory(){
+    let result
+    try{result=await this._drafts?.refresh()}catch{}
+    if(!result?.ok){this._draftInfo.textContent='Не удалось получить состояние хранилища';Object.values(this._draftControls).forEach(el=>el.disabled=false);return}
+    for(const [kind,input] of Object.entries(this._draftControls)){input.checked=result.consent[kind];input.disabled=false}
+    this._draftInfo.textContent=(result.available===false?'Защита ОС недоступна':result.available===true?'Защита ОС доступна':'Запись выключена')+' · '+(result.bytes/1048576).toFixed(2)+' из 50 МиБ'
+  }
+
   _buildCategory(title, rows) {
     const category = document.createElement('div')
     category.className = 'settings-category'
@@ -1876,6 +1944,8 @@ export class SettingsPage {
   destroy() {
     document.removeEventListener('keydown', this._onKeyDown)
     clearTimeout(this._savedTimer)
+    this._exportWarningsModal?.destroy()
+    this._exportWarningsModal = null
     this._backupDialog?.destroy()
     this._backupDialog = null
     this._backupCategory = null
@@ -1998,11 +2068,69 @@ export class SettingsPage {
 
       const details = [`тем: ${result.themesCount}`]
       if (result.connectionsCount > 0) details.push(`подключений: ${result.connectionsCount}`)
-      showToast(`Настройки экспортированы (${details.join(', ')})`, 'success')
-      if (result.warnings?.length) console.warn('Settings backup:', ...result.warnings)
+      const warnings = Array.isArray(result.warnings) ? result.warnings : []
+      if (warnings.length > 0) {
+        this._showExportWarnings(warnings, `Настройки экспортированы (${details.join(', ')}).`)
+      } else {
+        showToast(`Настройки экспортированы (${details.join(', ')})`, 'success')
+      }
     } finally {
       this._backupBusy = false
     }
+  }
+
+  _showExportWarnings(warnings, details = '') {
+    this._exportWarningsModal?.destroy()
+    const modal = new Modal({
+      title: 'Файл сохранён с предупреждениями',
+      size: 'md',
+      onClose: () => {
+        if (this._exportWarningsModal === modal) this._exportWarningsModal = null
+      },
+    })
+    this._exportWarningsModal = modal
+
+    const text = document.createElement('div')
+    text.className = 'settings-backup-message'
+    text.textContent = (details ? `${details} ` : '') + 'Часть данных не попала в файл. Причины перечислены ниже.'
+    modal.body.appendChild(text)
+
+    const list = document.createElement('ul')
+    list.className = 'settings-backup-warnings'
+    list.style.maxHeight = '50vh'
+    list.style.overflowY = 'auto'
+    for (const warning of warnings) {
+      const item = document.createElement('li')
+      item.textContent = String(warning)
+      list.appendChild(item)
+    }
+    modal.body.appendChild(list)
+
+    const okBtn = new Button({
+      variant: 'primary',
+      label: 'Понятно',
+      onClick: () => modal.destroy(),
+    })
+    modal.footer.append(okBtn.element)
+    modal.open({ initialFocus: okBtn.element })
+  }
+
+  async _ensureRestartReady() {
+    if (!this._checkRestartReady) return true
+    const result = await this._checkRestartReady()
+    if (result?.ok) return true
+    const details = Array.isArray(result?.documents) ? result.documents : []
+    const message = result?.error
+      ? result.error
+      : 'Импорт или откат перезапускает приложение. Сначала сохраните или закройте изменённые документы:'
+    await this._confirmDialog.openActions({
+      title: 'Сначала сохраните или закройте файлы',
+      message,
+      details,
+      cancelId: 'ok',
+      actions: [{ id: 'ok', label: 'Понятно', variant: 'primary', cancel: true }],
+    })
+    return false
   }
 
   async _importBackup() {
@@ -2024,8 +2152,10 @@ export class SettingsPage {
         }
         if (!preview?.success) throw new Error(preview?.error || 'Не удалось подготовить импорт')
         if (!await this._backupDialog.openPreview(preview.summary)) return
+        if (!await this._ensureRestartReady()) return
         const result = await this._api.settingsBackupImport(preview.token)
         if (!result?.success) throw new Error(result?.error || 'Не удалось импортировать настройки')
+        this._restartPending = true
         await this._backupDialog.openResult({
           message: `Импортировано: тем — ${result.themes}, SSH-подключений — ${result.connections}. После перезапуска импорт можно откатить в этом разделе.`,
           warnings: result.warnings || []
@@ -2055,9 +2185,11 @@ export class SettingsPage {
         confirmText: 'Откатить и перезапустить'
       })
       if (!ok) return
+      if (!await this._ensureRestartReady()) return
       await this._flushSettings()
       const undone = await this._api.settingsBackupUndo()
       if (!undone?.success) throw new Error(undone?.error || 'Не удалось откатить импорт')
+      this._restartPending = true
       this._api.appRelaunch()
     } catch (error) { showToast(error.message, 'error') }
     finally { this._backupBusy = false }
@@ -2069,12 +2201,15 @@ export class SettingsPage {
       clearTimeout(this._saveTimer)
       this._saveTimer = null
     }
+    if (this._restartPending) return
     await this._api.settingsSave(this._config)
   }
 
   _scheduleSave() {
+    if (this._restartPending) return
     clearTimeout(this._saveTimer)
     this._saveTimer = setTimeout(async () => {
+      if (this._restartPending) return
       await this._api.settingsSave(this._config)
       this._flashSaved()
     }, 300)

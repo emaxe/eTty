@@ -167,10 +167,28 @@ class ExecChannel implements RemoteExec {
     }
 
     final command = _buildCommand(script, args);
+    final stopwatch = Stopwatch()..start();
+    var sessionClosed = false;
 
-    final SSHSession session;
+    void closeSessionOnce(SSHSession target) {
+      if (sessionClosed) return;
+      sessionClosed = true;
+      try {
+        target.close();
+      } catch (_) {
+        // Канал уже мог быть закрыт транспортом — cleanup не должен ронять exec().
+      }
+    }
+
+    ExecResult timedOutResult() => ExecResult(
+      stdout: Uint8List(0),
+      stderr: Uint8List(0),
+      timedOut: true,
+    );
+
+    final Future<SSHSession> opening;
     try {
-      session = await client.execute(command);
+      opening = client.execute(command);
     } catch (error) {
       return ExecResult(
         stdout: Uint8List(0),
@@ -180,41 +198,130 @@ class ExecChannel implements RemoteExec {
       );
     }
 
+    // Открытие и завершение делят один срок: Future.timeout не отменяет исходный Future,
+    // поэтому обработчик позднего результата ставится до ожидания и сам закрывает канал.
+    final open = Completer<({SSHSession? session, bool timedOut, Object? error})>();
+    final openTimer = Timer(timeout, () {
+      if (!open.isCompleted) {
+        open.complete((session: null, timedOut: true, error: null));
+      }
+    });
+
+    unawaited(
+      opening.then<void>(
+        (session) {
+          if (open.isCompleted || stopwatch.elapsed >= timeout) {
+            if (!open.isCompleted) {
+              open.complete((session: null, timedOut: true, error: null));
+            }
+            closeSessionOnce(session);
+          } else {
+            open.complete((session: session, timedOut: false, error: null));
+          }
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (!open.isCompleted) {
+            open.complete((session: null, timedOut: false, error: error));
+          }
+        },
+      ),
+    );
+
+    final opened = await open.future;
+    openTimer.cancel();
+
+    if (opened.timedOut) return timedOutResult();
+    if (opened.error != null) {
+      return ExecResult(
+        stdout: Uint8List(0),
+        stderr: Uint8List(0),
+        timedOut: false,
+        error: opened.error,
+      );
+    }
+
+    final session = opened.session!;
+    if (stopwatch.elapsed >= timeout) {
+      closeSessionOnce(session);
+      return timedOutResult();
+    }
+
     final stdoutBuffer = BytesBuilder(copy: false);
     final stderrBuffer = BytesBuilder(copy: false);
-
-    // Переполнение maxBuffer — не ошибка: перестаём копить, но продолжаем слушать поток (иначе
-    // непрочитанные данные создают backpressure на удалённой стороне и процесс может зависнуть
-    // в записи), см. тот же приём в ssh-control-channel.js.
-    final stdoutSub = session.stdout.listen((chunk) {
-      if (stdoutBuffer.length < maxBufferBytes) stdoutBuffer.add(chunk);
-    });
-    final stderrSub = session.stderr.listen((chunk) {
-      if (stderrBuffer.length < maxBufferBytes) stderrBuffer.add(chunk);
-    });
-
-    if (stdin != null) {
-      session.stdin.add(stdin);
-    }
-    unawaited(session.stdin.close());
-
+    StreamSubscription<Uint8List>? stdoutSub;
+    StreamSubscription<Uint8List>? stderrSub;
+    Timer? timer;
     var timedOut = false;
-    final timer = Timer(timeout, () {
-      timedOut = true;
-      session.close();
-    });
-
     Object? error;
-    try {
-      await session.done;
-    } catch (e) {
-      error = e;
-    } finally {
-      timer.cancel();
-    }
 
-    await stdoutSub.cancel();
-    await stderrSub.cancel();
+    try {
+      // Переполнение maxBuffer — не ошибка: перестаём копить, но продолжаем слушать поток
+      // (иначе непрочитанные данные создают backpressure на удалённой стороне и процесс может
+      // зависнуть в записи), см. тот же приём в ssh-control-channel.js.
+      stdoutSub = session.stdout.listen((chunk) {
+        if (stdoutBuffer.length < maxBufferBytes) stdoutBuffer.add(chunk);
+      });
+      stderrSub = session.stderr.listen((chunk) {
+        if (stderrBuffer.length < maxBufferBytes) stderrBuffer.add(chunk);
+      });
+
+      if (stdin != null) {
+        session.stdin.add(stdin);
+      }
+      unawaited(session.stdin.close());
+
+      final done = Completer<void>();
+      Future<void>? doneFuture;
+      try {
+        doneFuture = session.done;
+      } catch (e) {
+        error = e;
+        if (!done.isCompleted) done.complete();
+      }
+      if (doneFuture != null) {
+        unawaited(
+          doneFuture.then<void>(
+            (_) {
+              if (!done.isCompleted) done.complete();
+            },
+            onError: (Object e, StackTrace stackTrace) {
+              error ??= e;
+              if (!done.isCompleted) done.complete();
+            },
+          ),
+        );
+      }
+
+      final remaining = timeout - stopwatch.elapsed;
+      if (remaining <= Duration.zero) {
+        timedOut = true;
+        closeSessionOnce(session);
+      } else if (!done.isCompleted) {
+        timer = Timer(remaining, () {
+          if (done.isCompleted) return;
+          timedOut = true;
+          closeSessionOnce(session);
+          done.complete();
+        });
+        await done.future;
+      }
+    } catch (e) {
+      error ??= e;
+      closeSessionOnce(session);
+    } finally {
+      timer?.cancel();
+      // Отмена подписки не должна оставлять вторую подписку или превращать cleanup в исключение.
+      try {
+        await stdoutSub?.cancel();
+      } catch (_) {
+        // Поток уже мог завершиться/закрыться транспортом.
+      }
+      try {
+        await stderrSub?.cancel();
+      } catch (_) {
+        // Поток уже мог завершиться/закрыться транспортом.
+      }
+    }
 
     return ExecResult(
       exitCode: session.exitCode,

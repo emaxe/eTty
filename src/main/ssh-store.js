@@ -3,9 +3,9 @@ import { join } from 'path'
 import { readFile, writeFile, mkdir, access } from 'fs/promises'
 import log from 'electron-log'
 import { atomicWrite } from './backup/import-journal.js'
+import { buildPortableConnectionsFromStore } from './backup/portable-connections.js'
 import { SSH_SESSION_CONFIG } from '../shared/ssh-session-config.js'
 import {
-  mapAuthTypeToPortable,
   mapAuthTypeFromPortable,
   buildEttyxPlaintext,
   encryptEttyx,
@@ -25,22 +25,33 @@ function emptyStore() {
   return { version: STORE_VERSION, connections: [] }
 }
 
-async function readStore() {
+async function readStore({ strict = false } = {}) {
   try {
     await access(CONFIG_DIR())
   } catch {
     await mkdir(CONFIG_DIR(), { recursive: true })
   }
 
+  let raw
   try {
-    const raw = await readFile(STORE_FILE(), 'utf-8')
+    raw = await readFile(STORE_FILE(), 'utf-8')
+  } catch (e) {
+    if (e.code === 'ENOENT') return emptyStore()
+    log.error('ssh-store: failed to read store', e.code || 'error')
+    if (strict) throw e
+    return emptyStore()
+  }
+
+  try {
     const parsed = JSON.parse(raw)
-    if (!parsed || !Array.isArray(parsed.connections)) return emptyStore()
+    if (!parsed || !Array.isArray(parsed.connections)) {
+      if (strict) throw new Error('Некорректный формат хранилища SSH-подключений')
+      return emptyStore()
+    }
     return parsed
   } catch (e) {
-    if (e.code !== 'ENOENT') {
-      log.error('ssh-store: failed to read, using empty store', e.message)
-    }
+    if (strict) throw e
+    log.error('ssh-store: failed to parse store', e.name || 'error')
     return emptyStore()
   }
 }
@@ -192,59 +203,34 @@ export async function getConnectionForLaunch(id) {
  * `authType: 'key'`-профили экспортируются без ключа (импортирующая сторона получает
  * предупреждение, см. `ettyx-format.js`/`connection_export.dart`).
  * @param {{ ids?: string[], includePrivateKeys?: boolean }} [opts]
- * @returns {Promise<{ portable: object[], count: number }>}
+ * @returns {Promise<{ portable: object[], count: number, warnings: string[] }>}
  */
 export async function buildPortableConnections({ ids, includePrivateKeys = false } = {}) {
-  const store = await readStore()
-  const selected = ids ? store.connections.filter(c => ids.includes(c.id)) : store.connections
-
-  const portable = []
-  for (const conn of selected) {
-    const secret = decryptSecret(conn.secret)
-    const secrets = {}
-    if (conn.authType === 'password') {
-      if (secret) secrets.password = secret
-    } else if (conn.authType === 'key') {
-      if (secret) secrets.passphrase = secret
-      if (includePrivateKeys && conn.privateKeyPath) {
-        try {
-          secrets.privateKeyPem = await readFile(conn.privateKeyPath, 'utf-8')
-        } catch (e) {
-          log.warn('ssh-store: failed to read private key for export', conn.id, e.message)
-        }
-      }
-    }
-    portable.push({
-      id: conn.id,
-      label: conn.label,
-      host: conn.host,
-      port: conn.port,
-      username: conn.user,
-      authType: mapAuthTypeToPortable(conn.authType),
-      persistence: conn.persistence,
-      tmuxSocket: conn.tmuxSocket,
-      hooksEnabled: conn.injectShellIntegration !== false,
-      secrets,
-    })
-  }
-
-  return { portable, count: portable.length }
+  const store = await readStore({ strict: true })
+  return buildPortableConnectionsFromStore({
+    connections: store.connections,
+    ids,
+    includePrivateKeys,
+    decryptSecret,
+    readKeyFile: filePath => readFile(filePath, 'utf-8'),
+    logKeyError: (connId, code) => log.warn('ssh-store: failed to read private key for export', connId, code),
+  })
 }
 
 /**
  * Собирает зашифрованный `.ettyx` (задача #31, REQ-22): портативные записи выбранных подключений
  * (или всех, если `ids` не передан) с расшифрованными секретами.
  * @param {{ ids?: string[], passphrase: string, includePrivateKeys?: boolean }} opts
- * @returns {Promise<{ success: true, fileContents: string, count: number } | { success: false, error: string }>}
+ * @returns {Promise<{ success: true, fileContents: string, count: number, warnings: string[] } | { success: false, error: string }>}
  */
 export async function exportConnectionsPayload({ ids, passphrase, includePrivateKeys = false }) {
   try {
-    const { portable, count } = await buildPortableConnections({ ids, includePrivateKeys })
+    const { portable, count, warnings } = await buildPortableConnections({ ids, includePrivateKeys })
     const fileContents = encryptEttyx(buildEttyxPlaintext(portable), passphrase)
-    return { success: true, fileContents, count }
+    return { success: true, fileContents, count, warnings }
   } catch (e) {
-    log.error('ssh-store: failed to export connections', e.message)
-    return { success: false, error: e.message }
+    log.error('ssh-store: failed to export connections', e.code || e.name || 'error')
+    return { success: false, error: 'Не удалось экспортировать подключения' }
   }
 }
 

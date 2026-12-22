@@ -1,0 +1,69 @@
+name: Desktop CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  desktop-tests:
+    name: Desktop JS tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.2'
+          cache: npm
+      - name: Install and verify shell tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux zsh
+          tmux -V
+      - run: npm ci
+      - run: npm test
+
+  desktop-build:
+    name: Desktop build and smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.2'
+          cache: npm
+      - name: Install Linux display and runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth zsh libgtk-3-0 libnss3 libgbm1 libasound2t64
+      - run: npm ci
+      - name: Configure Chromium sandbox helper on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+      - run: npm run build
+      - name: Native Electron smoke (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run smoke:electron
+      - name: Native Electron smoke (macOS and Windows)
+        if: runner.os != 'Linux'
+        run: npm run smoke:electron
+      - name: Desktop Electron E2E (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run test:electron

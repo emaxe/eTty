@@ -3,6 +3,7 @@ import log from 'electron-log'
 import { autoUpdater } from 'electron-updater'
 import { join } from 'path'
 import { IPC_CHANNELS } from '../../shared/ipc-channels.js'
+import { AppCloseController, EXPORT_TAB_STATE_EXPRESSION } from './app-close-controller.js'
 
 /**
  * Manages application lifecycle: window, menu, state persistence, updater.
@@ -29,6 +30,25 @@ export class AppService {
     this._saveSettings = saveSettings
     this._sshConnectionMasters = sshConnectionMasters
     this._mainWindow = null
+    this._closeController = new AppCloseController({
+      getWindow: () => this._mainWindow,
+      app,
+      log,
+      dialog: {
+        chooseQuitWithoutSaving: (win) => dialog.showMessageBoxSync(win, {
+          type: 'warning',
+          title: 'Закрытие eTty',
+          message: 'Окно не отвечает или ещё не готово. Выйти с потерей несохранённых изменений?',
+          buttons: ['Отмена', 'Выйти с потерей изменений'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        }) === 1,
+        showError: (title, message) => dialog.showErrorBox(title, message),
+      },
+      saveState: (win) => this._saveTabStateForClose(win),
+      teardown: () => this._teardownResources(),
+    })
   }
 
   createWindow() {
@@ -62,6 +82,8 @@ export class AppService {
   }
 
   get mainWindow() { return this._mainWindow }
+  get activeCloseRequestId(){return this._closeController.activeRequestId}
+  get grantedCloseRequestId(){return this._closeController.grantedRequestId}
 
   _setupWindowEvents(mainWindow) {
     mainWindow.on('enter-full-screen', () => {
@@ -78,27 +100,28 @@ export class AppService {
       mainWindow.webContents.send(IPC_CHANNELS.WINDOW_MAXIMIZED_CHANGE, false)
     })
 
-    mainWindow.on('close', async (e) => {
-      if (mainWindow._tabStateSaved) return
-      e.preventDefault()
-      if (mainWindow._tabStateSaving) return
-      mainWindow._tabStateSaving = true
-      try {
-        await this._historyManager.mergeAllTabsToGlobal(this._ptyManager)
-        const tabs = await mainWindow.webContents.executeJavaScript(
-          'window.__exportTabState ? window.__exportTabState() : []'
-        )
-        if (tabs.length > 0) {
-          await this._tabState.saveTabState(tabs)
-        }
-      } catch (err) {
-        log.error('tab-state: failed to save on close', err.message)
-      }
-      if (!mainWindow.isDestroyed()) {
-        mainWindow._tabStateSaved = true
-        mainWindow.close()
-      }
+    mainWindow.on('close', (e) => {
+      this._closeController.requestWindowClose(e, mainWindow)
     })
+  }
+
+  async _saveTabStateForClose(window) {
+    if (!window || window.isDestroyed?.()) return
+    const wc = window.webContents
+    if (!wc || wc.isDestroyed?.()) return
+    await this._historyManager.mergeAllTabsToGlobal(this._ptyManager)
+    if (!window.isDestroyed?.() && !wc.isDestroyed?.()) {
+      const tabs = await wc.executeJavaScript(EXPORT_TAB_STATE_EXPRESSION)
+      if (Array.isArray(tabs) && tabs.length > 0) {
+        await this._tabState.saveTabState(tabs)
+      }
+    }
+  }
+
+  _teardownResources() {
+    this._ptyManager.killAll()
+    this._fileManager.unwatchAll()
+    this._sshConnectionMasters?.disposeAll()
   }
 
   async startAgentAutoRefresh() {
@@ -171,30 +194,15 @@ export class AppService {
     this._buildMenu()
   }
 
-  async beforeQuit() {
-    // Сохранить табы, если окно ещё открыто и не сохранено
-    if (this._mainWindow && !this._mainWindow.isDestroyed() && !this._mainWindow._tabStateSaved) {
-      try {
-        await this._historyManager.mergeAllTabsToGlobal(this._ptyManager)
-        const tabs = await this._mainWindow.webContents.executeJavaScript(
-          'window.__exportTabState ? window.__exportTabState() : []'
-        )
-        if (tabs.length > 0) {
-          await this._tabState.saveTabState(tabs)
-        }
-      } catch (err) {
-        log.error('tab-state: failed to save on before-quit', err.message)
-      }
-    }
-    this._ptyManager.killAll()
-    this._fileManager.unwatchAll()
-    this._sshConnectionMasters?.disposeAll()
+  handleBeforeQuit(event) {
+    return this._closeController.requestBeforeQuit(event)
+  }
+
+  requestRelaunch() {
+    this._closeController.requestRelaunch()
   }
 
   quit() {
-    this._ptyManager.killAll()
-    this._fileManager.unwatchAll()
-    this._sshConnectionMasters?.disposeAll()
-    app.quit()
+    this._closeController.requestQuit()
   }
 }

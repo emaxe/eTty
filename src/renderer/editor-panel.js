@@ -2,7 +2,7 @@ import { Icons } from './icons.js'
 import { UI_DIMENSIONS } from './core/config/ui-dimensions.js'
 import { APP_CONFIG } from './core/config/app-config.js'
 import { DraggableTabs } from './components/base/tabs/draggable-tabs.js'
-import { EditorState, Compartment, StateField, StateEffect, RangeSetBuilder } from '@codemirror/state'
+import { EditorState, Compartment, StateField, StateEffect, RangeSetBuilder, Transaction } from '@codemirror/state'
 import {
   EditorView,
   keymap,
@@ -40,6 +40,9 @@ import { fileLinksExtension } from './editor-file-links.js'
 import { ContextMenu } from './components/base/context-menu/context-menu.js'
 import { Button } from './components/base/button/button.js'
 import { Modal, registerModal } from './components/base/modal/modal.js'
+import { showToast } from './components/toast/toast.js'
+import { DocumentSaveController, buildSaveTarget, resolveOwnerFsContext, contextKey } from './core/editor-save.js'
+import { CloseGroupController, createCloseSnapshot } from './core/editor-close.js'
 
 // ── Diff Gutter Extension ────────────────────────────────────────────────────
 
@@ -106,14 +109,24 @@ export class EditorPanel {
    * @param {Function}   opts.shellCmdToPty  — (data: string) => void, clears line + writes for shell commands
    * @param {Function}   opts.getActiveCwd   — () => string, active terminal cwd
    */
-  constructor({ panelEl, resizeHandleEl, eventBus, electronAPI, getActiveCwd, store, paths }) {
+  constructor({ panelEl, resizeHandleEl, eventBus, electronAPI, rawApi, confirmDialog, getActiveCwd, store, paths, drafts }) {
     this._panelEl = panelEl
     this._resizeHandleEl = resizeHandleEl
     this._bus = eventBus
     this._api = electronAPI
+    this._rawApi = rawApi || electronAPI
+    this._confirmDialog = confirmDialog || null
     this._getActiveCwd = getActiveCwd
     this._store = store
     this._paths = paths
+    this._drafts = drafts
+    this._draftStatus=document.createElement('button')
+    this._draftStatus.type='button'
+    this._draftStatus.hidden=true
+    this._draftStatus.addEventListener('click',()=>{const active=this._tabs.get(this._activeFilePath);if(active?.modified)this._drafts?.change(active,{immediate:true})})
+    this._draftStatus.className='editor-draft-status'
+    this._draftStatus.setAttribute('role','status')
+    this._draftStatus.title='Состояние защищённой копии / повторить запись'
 
     this._tabBarEl = panelEl.querySelector('#editor-tab-bar')
     this._bodyEl = panelEl.querySelector('#editor-body')
@@ -124,11 +137,19 @@ export class EditorPanel {
     this._statusFile = panelEl.querySelector('#editor-status-file')
     this._statusPos = panelEl.querySelector('#editor-status-pos')
     this._statusModified = panelEl.querySelector('#editor-status-modified')
+    this._statusModified?.after(this._draftStatus)
 
     // Map<filePath, { view, element, modified, originalContent, originalMtime, pendingClose }>
     this._tabs = new Map()
     this._activeFilePath = null
-    this._conflictOverlay = null
+    this._ownerTab = null
+    this._conflict = null
+    this._saveController = new DocumentSaveController({ api: this._rawApi })
+    this._closeGroupController = new CloseGroupController({
+      saveTarget: (snapshot) => this._saveSnapshot(snapshot),
+      requestDecision: (payload) => this._requestGroupCloseDecision(payload),
+      reportError: (message) => this._reportSaveError(message),
+    })
 
     this._contextMenu = new ContextMenu()
 
@@ -139,6 +160,8 @@ export class EditorPanel {
     // Compartments for hot-swap
     this._themeCompartment = new Compartment()
     this._wrapCompartment = new Compartment()
+    this._lockCompartment = new Compartment()
+    this._editingLocked = false
     this._currentThemeExts = [_fallbackHighlight]
     this._wordWrap = false
 
@@ -157,12 +180,32 @@ export class EditorPanel {
 
   // ── Public API ───────────────────────────────────────────────────────────
 
+  setEditingLocked(locked) {
+    const next = !!locked
+    if (this._editingLocked === next) return
+    this._editingLocked = next
+    const ext = next ? EditorView.editable.of(false) : []
+    for (const [, tab] of this._tabs) {
+      try {
+        tab.view.dispatch({ effects: this._lockCompartment.reconfigure(ext) })
+      } catch { /* view detached/destroyed */ }
+    }
+  }
+
+  isEditingLocked() {
+    return this._editingLocked
+  }
+
   async openFile(rawPath) {
+    if (this._editingLocked) return
     // Канонический вид пути = ключ вкладки: `C:\\a`, `c:/a` и `C:\\a\\.` — один файл
     const filePath = this._paths.current().normalize(rawPath)
+    const openingOwner=this._ownerTab, openingTabs=this._tabs
+    const contextCurrent=()=>this._ownerTab===openingOwner&&this._tabs===openingTabs&&!this._editingLocked
     // If already open, check sync and switch
     if (this._tabs.has(filePath)) {
       await this._checkAndSyncTab(filePath)
+      if(!contextCurrent())return
       this._switchToTab(filePath)
       this.show()
       return
@@ -175,6 +218,7 @@ export class EditorPanel {
       this._api.fsReadFile(filePath),
       this._api.fsStatFile(filePath)
     ])
+    if(!contextCurrent())return
     if (!readResult.success) {
       this._showPlaceholder(`Не удалось открыть файл:\n${readResult.error}`)
       return
@@ -182,6 +226,7 @@ export class EditorPanel {
 
     const content = readResult.content
     const langExts = await getLanguageExtension(filePath)
+    if(!contextCurrent())return
 
     let view
     try {
@@ -198,11 +243,12 @@ export class EditorPanel {
       view,
       element: tabEl,
       modified: false,
-      originalContent: content,
+      originalContent: view.state.doc.toString(),
       originalMtime: statResult.success ? statResult.mtimeMs : 0,
       pendingClose: false
     })
 
+    this._drafts?.register(this._ownerTab,filePath,this._tabs.get(filePath))
     this._tabBarEl.appendChild(tabEl)
     this._draggable.observeElement(tabEl)
     this._syncStore()
@@ -271,37 +317,214 @@ export class EditorPanel {
     return this._wordWrap
   }
 
-  async saveActiveFile() {
-    const filePath = this._activeFilePath
-    if (!filePath) return
-    const tab = this._tabs.get(filePath)
-    if (!tab) return
-
-    const content = tab.view.state.doc.toString()
-
-    // Check if file changed on disk since last open/save
-    const stat = await this._api.fsStatFile(filePath)
-    if (stat.success && stat.mtimeMs > (tab.originalMtime || 0)) {
-      this._showSaveConflictDialog(filePath, stat.mtimeMs, content)
-      return
-    }
-
-    await this._doSaveFile(filePath, content)
+  /** Владелец показанной карты вкладок редактора (активная терминальная вкладка). */
+  setOwner(owner) {
+    this._ownerTab = owner || null
+    if(owner)for(const [path,tab] of this._tabs)this._drafts?.register(owner,path,tab)
   }
 
-  async _doSaveFile(filePath, content) {
-    const tab = this._tabs.get(filePath)
-    if (!tab) return
+  getOwner() {
+    return this._ownerTab
+  }
 
-    const result = await this._api.fsWriteFile(filePath, content)
-    if (result.success) {
-      tab.originalContent = content
-      const stat = await this._api.fsStatFile(filePath)
-      tab.originalMtime = stat.success ? stat.mtimeMs : Date.now()
-      this._setModified(filePath, false)
-      this._updateSyncButton(false)
-      this._bus.emit('editor.file-saved', { filePath })
+  getLiveTabs() {
+    return this._tabs
+  }
+
+  _isDocumentOwned(owner, filePath, tab) {
+    if (!owner || !tab) return false
+    if (owner === this._ownerTab) return this._tabs.get(filePath) === tab
+    const detached = owner.editorState?._detachedTabs
+    return detached instanceof Map && detached.get(filePath) === tab
+  }
+
+  _buildSaveTarget(owner, filePath, tab) {
+    return buildSaveTarget({
+      owner,
+      tab,
+      filePath,
+      getText: () => tab.view.state.doc.toString(),
+      getDoc: () => tab.view.state.doc,
+      isOwned: () => this._isDocumentOwned(owner, filePath, tab),
+      isActive: () => owner === this._ownerTab && this._tabs.get(filePath) === tab,
+    })
+  }
+
+  async saveActiveFile() {
+    const filePath = this._activeFilePath
+    const owner = this._ownerTab
+    if (!filePath || !owner) return false
+    const tab = this._tabs.get(filePath)
+    if (!tab) return false
+    return this.saveTarget(owner, filePath, tab)
+  }
+
+  async saveTarget(owner, filePath, tab, handlers = {}) {
+    if (!owner || !tab || !this._isDocumentOwned(owner, filePath, tab)) return false
+    const target = this._buildSaveTarget(owner, filePath, tab)
+    if (!target.ctx) {
+      this._reportSaveError(owner.ssh
+        ? 'Нет готового SSH-подключения для сохранения файла. Дождитесь подключения и повторите.'
+        : 'Не удалось определить файловую систему для сохранения')
+      return false
     }
+    return this._saveController.save(target, {
+      requestConflict: (info) => this._openSaveConflictDialog(info),
+      onError: (message) => this._reportSaveError(message),
+      onStateChange: (changedTab) => {this._applyTabModified(changedTab);this._drafts?.saved(changedTab)},
+      onSaved: (info) => {
+        this._updateSyncButton(false)
+        this._bus?.emit('editor.file-saved', { filePath, ctx: info.ctx })
+      },
+      ...handlers,
+    })
+  }
+
+  async _saveSnapshot(snapshot) {
+    return this.saveTarget(snapshot.owner, snapshot.filePath, snapshot.tab)
+  }
+
+  _reportSaveError(message) {
+    showToast(message, 'error')
+  }
+
+  _applyTabModified(tab) {
+    if (!tab?.element) return
+    tab.element.classList.toggle('modified', !!tab.modified)
+    if (this._tabs.get(this._activeFilePath) === tab && this._statusModified) {
+      this._statusModified.textContent = tab.modified ? '●' : ''
+    }
+  }
+
+  /**
+   * Общий снимок живых документов для закрытия (редактор, терминал, окно).
+   * @param {Array<{owner:object, filePath:string, tab:object}>} entries
+   * @param {{ getOwnerLabel?: (owner:object)=>string, isOwnerAlive?: (owner:object)=>boolean }} [opts]
+   */
+  createCloseSnapshots(entries, { getOwnerLabel = () => '', isOwnerAlive = () => true } = {}) {
+    const snaps = []
+    for (const { owner, filePath, tab } of entries) {
+      if (!owner || !tab || typeof tab.view?.state?.doc?.toString !== 'function') continue
+      snaps.push(createCloseSnapshot({
+        owner,
+        ownerLabel: getOwnerLabel(owner),
+        filePath,
+        tab,
+        getText: () => tab.view.state.doc.toString(),
+        getDoc: () => tab.view.state.doc,
+        isOwned: () => this._isDocumentOwned(owner, filePath, tab),
+        isOwnerAlive: () => isOwnerAlive(owner),
+        isSaving: () => this._saveController.isSaving(tab),
+        resourceKey: `${contextKey(resolveOwnerFsContext(owner)) || 'none'}|${filePath}`,
+      }))
+    }
+    return snaps
+  }
+
+  async prepareCloseSnapshots(snapshots, opts = {}) {
+    return this._closeGroupController.prepare(snapshots, opts)
+  }
+
+  /** Закрыть живые вкладки редактора по снимку группы (без await между проверкой и удалением). */
+  finalizeCloseSnapshots(snapshots) {
+    if (!Array.isArray(snapshots) || snapshots.length === 0) return false
+    for (const s of snapshots) {
+      const tab = s.tab
+      if (this._tabs.get(s.filePath) !== tab) return false
+      if (this._saveController.isSaving(tab)) return false
+      if (tab.view.state.doc !== s.doc) return false
+    }
+    const closing = new Set(snapshots.map(s => s.tab))
+    let removedActive = false
+    for (const s of snapshots) {
+      const tab = s.tab
+      if (this._tabs.get(s.filePath) !== tab) continue
+      this._drafts?.close(tab,true)
+      tab.element.remove()
+      if (this._bodyEl?.contains(tab.view.dom)) tab.view.dom.remove()
+      try { tab.view.destroy() } catch { /* already destroyed */ }
+      this._tabs.delete(s.filePath)
+      if (this._activeFilePath === s.filePath) {
+        removedActive = true
+        this._activeFilePath = null
+      }
+    }
+    if (closing.size === 0) return false
+    this._syncStore()
+    if (removedActive) {
+      const remaining = [...this._tabs.keys()]
+      if (remaining.length > 0) {
+        this._switchToTab(remaining[remaining.length - 1])
+      } else {
+        this._showPlaceholder('Файл не открыт')
+        this._updateStatusBar()
+        this._updateSendButton()
+        this.hide()
+      }
+    }
+    return true
+  }
+
+  /** Удалить буферы и состояние владельца при закрытии его терминальной вкладки. */
+  discardOwnerDocuments(owner) {
+    if (!owner) return
+    if (owner === this._ownerTab) {
+      const closingTabs = new Set(this._tabs.values())
+      for (const [, tab] of this._tabs) {
+        this._drafts?.close(tab,false)
+        tab.element?.remove()
+        if (this._bodyEl?.contains(tab.view.dom)) tab.view.dom.remove()
+        if (!this._saveController.isSaving(tab)) {
+          try { tab.view.destroy() } catch { /* destroyed */ }
+        }
+      }
+      this._tabs.clear()
+      this._activeFilePath = null
+      this._ownerTab = null
+      if (this._conflict && (!this._conflict.tab || closingTabs.has(this._conflict.tab))) {
+        this._closeConflictOverlay()
+      }
+      if (this._bodyEl) {
+        this._showPlaceholder('Файл не открыт')
+        this._updateStatusBar()
+        this._updateSendButton()
+        this.hide()
+      }
+      this._syncStore()
+      return
+    }
+    const detached = owner.editorState?._detachedTabs
+    if (detached instanceof Map) {
+      for (const [, tab] of detached) {
+        this._drafts?.close(tab,false)
+        if (!this._saveController.isSaving(tab)) {
+          try { tab.view.destroy() } catch { /* destroyed */ }
+        }
+        tab.element?.remove()
+      }
+      detached.clear()
+    }
+    if (owner.editorState) owner.editorState = null
+  }
+
+  hasModifiedDocumentsForOwner(owner) {
+    if (!owner) return false
+    if (owner === this._ownerTab) {
+      for (const [, tab] of this._tabs) if (tab.modified) return true
+      return false
+    }
+    const detached = owner.editorState?._detachedTabs
+    if (detached instanceof Map) {
+      for (const [, tab] of detached) if (tab.modified) return true
+    }
+    return false
+  }
+
+  /** Модифицированные документы владельца (для проверки в onPtyExit без диалога). */
+  hasLiveDocumentsForOwner(owner) {
+    if (!owner) return false
+    if (owner === this._ownerTab) return this._tabs.size > 0
+    return owner.editorState?._detachedTabs instanceof Map && owner.editorState._detachedTabs.size > 0
   }
 
   hasUnsavedChanges() {
@@ -369,6 +592,7 @@ export class EditorPanel {
   async restoreState(state) {
     // Clean up any current editor tabs — destroy CodeMirror views to prevent leaks
     for (const [, tab] of this._tabs) {
+      this._drafts?.close(tab,false)
       if (this._bodyEl.contains(tab.view.dom)) tab.view.dom.remove()
       tab.element.remove()
       tab.view.destroy()
@@ -479,6 +703,9 @@ export class EditorPanel {
         // Word wrap (hot-swappable)
         this._wrapCompartment.of(this._wordWrap ? EditorView.lineWrapping : []),
 
+        // Временная блокировка редактирования на время согласования закрытия
+        this._lockCompartment.of(this._editingLocked ? EditorView.editable.of(false) : []),
+
         // Language (static per file)
         ...langExts,
 
@@ -520,7 +747,7 @@ export class EditorPanel {
         // Update listener for dirty tracking and status bar
         EditorView.updateListener.of(update => {
           if (update.docChanged) {
-            self._onDocChanged(filePath, update.state.doc.toString())
+            self._onDocChanged(filePath, update.state.doc.toString(), update.view)
           }
           if (update.selectionSet || update.docChanged) {
             self._updateStatusBar()
@@ -624,8 +851,10 @@ export class EditorPanel {
 
   _closeTab(filePath) {
     const tab = this._tabs.get(filePath)
-    if (!tab) return
+    if (!tab) return false
+    if (this._saveController.isSaving(tab)) return false
 
+    this._drafts?.close(tab,true)
     // Remove DOM
     tab.element.remove()
     if (this._bodyEl.contains(tab.view.dom)) {
@@ -648,13 +877,14 @@ export class EditorPanel {
         this.hide()
       }
     }
+    return true
   }
 
   _confirmClose(filePath) {
     const tab = this._tabs.get(filePath)
     if (!tab || tab.pendingClose) return
 
-    const name = this._paths.current().basename(filePath)
+    const owner = this._ownerTab
     tab.pendingClose = true
 
     // Replace close button with confirm/cancel
@@ -683,24 +913,40 @@ export class EditorPanel {
     cancelBtn.title = 'Отмена'
     cancelBtn.innerHTML = Icons.arrowLeft
 
+    let saving = false
+
     const restore = () => {
       tab.pendingClose = false
       confirmSpan.remove()
       originalClose.style.display = ''
+      saveBtn.disabled = false
+      discardBtn.disabled = false
+      if (this._tabs.get(filePath) === tab) this._focusActiveEditor()
     }
 
     saveBtn.addEventListener('click', async (e) => {
       e.stopPropagation()
-      await this.saveActiveFile()
-      this._closeTab(filePath)
+      if (saving) return
+      saving = true
+      saveBtn.disabled = true
+      discardBtn.disabled = true
+      const saved = await this.saveTarget(owner, filePath, tab)
+      if (saved === true && this._tabs.get(filePath) === tab && tab.modified === false) {
+        this._closeTab(filePath)
+      } else {
+        restore()
+      }
     })
     discardBtn.addEventListener('click', (e) => {
       e.stopPropagation()
-      tab.modified = false
+      if (saving) return
+      if (this._saveController.isSaving(tab)) return
+      if (this._tabs.get(filePath) !== tab) return
       this._closeTab(filePath)
     })
     cancelBtn.addEventListener('click', (e) => {
       e.stopPropagation()
+      if (saving) return
       restore()
     })
 
@@ -709,13 +955,21 @@ export class EditorPanel {
     this._switchToTab(filePath)
   }
 
-  _onDocChanged(filePath, newContent) {
+  _focusActiveEditor() {
+    if (!this._activeFilePath) return
+    const tab = this._tabs.get(this._activeFilePath)
+    if (!tab?.view) return
+    try { tab.view.focus() } catch { /* view may be detached */ }
+  }
+
+  _onDocChanged(filePath, newContent, view) {
     const tab = this._tabs.get(filePath)
-    if (!tab) return
+    if (!tab || (view && tab.view!==view)) return
     const modified = newContent !== tab.originalContent
     if (modified !== tab.modified) {
       this._setModified(filePath, modified)
     }
+    this._drafts?.change(tab)
   }
 
   _setModified(filePath, modified) {
@@ -728,7 +982,22 @@ export class EditorPanel {
     }
   }
 
+  applyRecoveredText(tab,original,mtime,text){
+    const normalized=original.replace(/\r\n?/g,'\n')
+    tab.originalContent=normalized;tab.originalMtime=mtime;tab.baseUncertain=false;tab.recoveredDraft=true
+    if(tab.view.state.doc.toString()!==normalized){
+      tab.view.dispatch({changes:{from:0,to:tab.view.state.doc.length,insert:normalized},annotations:Transaction.addToHistory.of(false)})
+    }
+    tab.view.dispatch({changes:{from:0,to:tab.view.state.doc.length,insert:text}})
+  }
+
+  updateDraftStatus(tab=null){
+    const active=this._tabs.get(this._activeFilePath)
+    if(!tab||tab===active){this._draftStatus.textContent=active?this._drafts?.display(active)||'':'';this._draftStatus.hidden=!this._draftStatus.textContent}
+  }
+
   _updateStatusBar() {
+    this.updateDraftStatus()
     const filePath = this._activeFilePath
     if (!filePath) {
       this._statusFile.textContent = ''
@@ -906,24 +1175,33 @@ export class EditorPanel {
   // — File sync —
 
   async _checkAndSyncTab(filePath) {
+    if (this._editingLocked) return
     const tab = this._tabs.get(filePath)
-    if (!tab) return
+    if (!tab || this._saveController.isSaving(tab)) return
+    const doc = tab.view.state.doc
+    const content = doc.toString()
+    const baseMtime = tab.originalMtime || 0
 
     const stat = await this._api.fsStatFile(filePath)
-    if (!stat.success) return
+    if (!tab.view || this._tabs.get(filePath) !== tab) return
+    if (this._saveController.isSaving(tab)) return
+    if (tab.view.state.doc !== doc || doc.toString() !== content) return
+    if (!stat || !stat.success) return
 
-    const isOutdated = stat.mtimeMs > (tab.originalMtime || 0)
+    const isOutdated = stat.mtimeMs > baseMtime
     if (!isOutdated) {
       this._updateSyncButton(false)
       return
     }
 
     if (!tab.modified) {
-      // Clean tab — auto-reload
+      // Clean tab — auto-reload только если за время запроса вкладка не изменилась.
       const read = await this._api.fsReadFile(filePath)
-      if (read.success) {
-        this._reloadTabContent(filePath, read.content, stat.mtimeMs)
+      if (!read?.success) {
+        this._updateSyncButton(false)
+        return
       }
+      this._reloadTabContent(filePath, read.content, stat.mtimeMs, { tab, doc, content, baseMtime })
       this._updateSyncButton(false)
       return
     }
@@ -932,12 +1210,20 @@ export class EditorPanel {
     this._updateSyncButton(true)
   }
 
-  _reloadTabContent(filePath, newContent, newMtime) {
+  _reloadTabContent(filePath, newContent, newMtime, expected = null) {
     const tab = this._tabs.get(filePath)
-    if (!tab) return
+    if (!tab) return false
+    if (this._saveController.isSaving(tab)) return false
+    if (expected) {
+      if (expected.tab && expected.tab !== tab) return false
+      if (expected.doc && tab.view.state.doc !== expected.doc) return false
+      if (expected.content != null && tab.view.state.doc.toString() !== expected.content) return false
+      if (expected.baseMtime != null && (tab.originalMtime || 0) !== expected.baseMtime) return false
+      if (!expected.explicitReload && tab.modified) return false
+    }
 
     // Update metadata BEFORE dispatch so _onDocChanged sees correct originalContent
-    tab.originalContent = newContent
+    tab.originalContent = newContent.replace(/\r\n?/g,'\n')
     tab.originalMtime = newMtime
 
     const view = tab.view
@@ -949,6 +1235,8 @@ export class EditorPanel {
       }
     })
     view.dispatch(tr)
+    this._drafts?.clear(tab)
+    return true
   }
 
   _updateSyncButton(isOutdated) {
@@ -957,15 +1245,22 @@ export class EditorPanel {
   }
 
   async _onSyncButtonClick() {
+    if (this._editingLocked) return
     const filePath = this._activeFilePath
     if (!filePath) return
     const tab = this._tabs.get(filePath)
-    if (!tab) return
+    if (!tab || this._saveController.isSaving(tab)) return
+    const doc = tab.view.state.doc
+    const content = doc.toString()
+    const baseMtime = tab.originalMtime || 0
 
     const stat = await this._api.fsStatFile(filePath)
-    if (!stat.success) return
+    if (this._tabs.get(filePath) !== tab || !tab.view) return
+    if (this._saveController.isSaving(tab)) return
+    if (tab.view.state.doc !== doc || doc.toString() !== content) return
+    if (!stat || !stat.success) return
 
-    const isOutdated = stat.mtimeMs > (tab.originalMtime || 0)
+    const isOutdated = stat.mtimeMs > baseMtime
     if (!isOutdated) {
       this._updateSyncButton(false)
       return
@@ -973,8 +1268,8 @@ export class EditorPanel {
 
     if (!tab.modified) {
       const read = await this._api.fsReadFile(filePath)
-      if (read.success) {
-        this._reloadTabContent(filePath, read.content, stat.mtimeMs)
+      if (read?.success) {
+        this._reloadTabContent(filePath, read.content, stat.mtimeMs, { tab, doc, content, baseMtime })
       }
       this._updateSyncButton(false)
       return
@@ -984,15 +1279,8 @@ export class EditorPanel {
   }
 
   _showConflictDialog(filePath, newMtime) {
-    this._closeConflictOverlay()
-
+    const state = this._createConflictOverlay()
     const fileName = this._paths.current().basename(filePath)
-
-    const overlay = document.createElement('div')
-    overlay.className = 'conflict-dialog-overlay'
-
-    const dialog = document.createElement('div')
-    dialog.className = 'conflict-dialog'
 
     const header = document.createElement('div')
     header.className = 'conflict-dialog-header'
@@ -1006,68 +1294,62 @@ export class EditorPanel {
     actions.className = 'conflict-dialog-actions'
 
     const btnKeep = new Button({ variant: 'default', label: 'Оставить мои изменения' }).element
-
     const btnReload = new Button({ variant: 'danger', label: 'Загрузить с диска' }).element
-
     const btnDiff = new Button({ variant: 'primary', label: 'Показать diff' }).element
 
-    const close = () => {
-      this._closeConflictOverlay()
-    }
-
-    btnKeep.addEventListener('click', close)
-
+    btnKeep.addEventListener('click', () => this._closeConflictOverlay())
     btnReload.addEventListener('click', async () => {
+      if (this._conflict !== state || state.settled) return
       const read = await this._api.fsReadFile(filePath)
-      if (read.success) {
-        this._reloadTabContent(filePath, read.content, newMtime)
+      if (this._conflict !== state || state.settled) return
+      if (read?.success) {
+        this._reloadTabContent(filePath, read.content, newMtime, { tab: state.tab || undefined, explicitReload: true })
       }
-      close()
+      this._closeConflictOverlay()
     })
-
     btnDiff.addEventListener('click', () => {
-      this._showConflictDiff(filePath, newMtime, overlay, dialog)
+      this._showConflictDiff(filePath, newMtime, state)
     })
 
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) close() })
-
+    const closeBtn = this._createConflictCloseButton(state)
+    header.appendChild(closeBtn)
     actions.append(btnKeep, btnReload, btnDiff)
-    dialog.append(header, body, actions)
-    overlay.appendChild(dialog)
-    document.body.appendChild(overlay)
-    overlay._diffEditors = []
-    this._conflictOverlay = overlay
-    overlay._release = registerModal(overlay, dialog, { onClose: () => this._closeConflictOverlay() })
-    btnKeep.focus()
+    state.dialog.append(header, body, actions)
+    state.tab = this._tabs.get(filePath) || null
+    this._registerConflictModal(state, {
+      onDismiss: () => this._closeConflictOverlay(),
+      initialFocus: btnKeep,
+    })
   }
 
-  async _showConflictDiff(filePath, newMtime, overlay, dialog) {
+  async _showConflictDiff(filePath, newMtime, state) {
     const tab = this._tabs.get(filePath)
-    if (!tab) return
+    if (!tab || this._conflict !== state || state.settled) return
 
     const read = await this._api.fsReadFile(filePath)
-    if (!read.success) return
+    if (this._conflict !== state || state.settled) return
+    if (!read?.success) return
 
     const langExts = await getLanguageExtension(filePath)
+    if (this._conflict !== state || state.settled) return
 
-    // Clear existing dialog content and switch to full-height diff mode
+    const { dialog } = state
     dialog.innerHTML = ''
     dialog.classList.add('diff-mode')
 
     const header = document.createElement('div')
     header.className = 'conflict-dialog-header'
     header.textContent = 'Сравнение версий'
+    header.appendChild(this._createConflictCloseButton(state))
 
     const diffContainer = document.createElement('div')
     diffContainer.className = 'conflict-diff-container'
-
     const pair = document.createElement('div')
     pair.className = 'conflict-diff-pair'
 
     const readOnlyExt = EditorView.editable.of(false)
     const themeExt = this._themeCompartment.of(this._currentThemeExts)
 
-    // Current editor version (CodeMirror read-only)
     const currentPanel = document.createElement('div')
     currentPanel.className = 'conflict-diff-panel'
     const currentLabel = document.createElement('div')
@@ -1077,21 +1359,15 @@ export class EditorPanel {
       state: EditorState.create({
         doc: tab.view.state.doc.toString(),
         extensions: [
-          themeExt,
-          readOnlyExt,
-          lineNumbers(),
-          highlightActiveLineGutter(),
-          highlightActiveLine(),
-          drawSelection(),
-          bracketMatching(),
-          foldGutter(),
+          themeExt, readOnlyExt,
+          lineNumbers(), highlightActiveLineGutter(), highlightActiveLine(),
+          drawSelection(), bracketMatching(), foldGutter(),
           ...langExts
         ]
       })
     })
     currentPanel.append(currentLabel, currentEditor.dom)
 
-    // Disk version (CodeMirror read-only)
     const diskPanel = document.createElement('div')
     diskPanel.className = 'conflict-diff-panel'
     const diskLabel = document.createElement('div')
@@ -1101,14 +1377,9 @@ export class EditorPanel {
       state: EditorState.create({
         doc: read.content,
         extensions: [
-          themeExt,
-          readOnlyExt,
-          lineNumbers(),
-          highlightActiveLineGutter(),
-          highlightActiveLine(),
-          drawSelection(),
-          bracketMatching(),
-          foldGutter(),
+          themeExt, readOnlyExt,
+          lineNumbers(), highlightActiveLineGutter(), highlightActiveLine(),
+          drawSelection(), bracketMatching(), foldGutter(),
           ...langExts
         ]
       })
@@ -1117,50 +1388,43 @@ export class EditorPanel {
 
     pair.append(currentPanel, diskPanel)
     diffContainer.appendChild(pair)
-
-    // Synchronize scroll between the two diff panels (percentage-based)
     this._syncDiffScroll(currentEditor, diskEditor)
-
-    overlay._diffEditors.push(currentEditor, diskEditor)
+    state.diffEditors.push(currentEditor, diskEditor)
 
     const actions = document.createElement('div')
     actions.className = 'conflict-dialog-actions'
-
     const btnKeep = new Button({ variant: 'default', label: 'Оставить мои изменения' }).element
-
     const btnReload = new Button({ variant: 'danger', label: 'Загрузить с диска' }).element
-
-    const close = () => {
-      currentEditor.destroy()
-      diskEditor.destroy()
-      overlay._diffEditors = []
-      this._closeConflictOverlay()
-    }
-
-    btnKeep.addEventListener('click', close)
+    btnKeep.addEventListener('click', () => this._closeConflictOverlay())
     btnReload.addEventListener('click', () => {
-      this._reloadTabContent(filePath, read.content, newMtime)
-      close()
+      if (this._conflict !== state || state.settled) return
+      this._reloadTabContent(filePath, read.content, newMtime, { tab, explicitReload: true })
+      this._closeConflictOverlay()
     })
-
     actions.append(btnKeep, btnReload)
     dialog.append(header, diffContainer, actions)
   }
 
-  _showSaveConflictDialog(filePath, diskMtime, pendingContent) {
-    this._closeConflictOverlay()
+  _showSaveConflictDialog(filePath, diskMtime, pendingContent, meta = {}) {
+    return this._openSaveConflictDialog({ filePath, diskMtime, pendingContent, ...meta })
+  }
 
+  /** Открыть diff для активного конфликта сохранения (используется и внешними тестами). */
+  _openSaveConflictDiff(filePath, diskMtime, pendingContent, target = null) {
+    const state = this._conflict
+    if (!state) return Promise.resolve()
+    return this._showSaveConflictDiff(state, { filePath, diskMtime, pendingContent, target })
+  }
+
+  _openSaveConflictDialog({ filePath, diskMtime, pendingContent, target = null }) {
+    const state = this._createConflictOverlay()
     const fileName = this._paths.current().basename(filePath)
-
-    const overlay = document.createElement('div')
-    overlay.className = 'conflict-dialog-overlay'
-
-    const dialog = document.createElement('div')
-    dialog.className = 'conflict-dialog'
+    const ownerLabel = target?.owner?.ssh?.label
 
     const header = document.createElement('div')
     header.className = 'conflict-dialog-header'
-    header.textContent = `Файл изменён на диске: ${fileName}`
+    header.textContent = `Файл изменён на диске: ${fileName}${ownerLabel ? ` (${ownerLabel})` : ''}`
+    header.appendChild(this._createConflictCloseButton(state))
 
     const body = document.createElement('div')
     body.className = 'conflict-dialog-body'
@@ -1170,54 +1434,59 @@ export class EditorPanel {
     actions.className = 'conflict-dialog-actions'
 
     const btnOverwrite = new Button({ variant: 'danger', label: 'Перезаписать' }).element
-
     const btnCancel = new Button({ variant: 'default', label: 'Отменить' }).element
-
     const btnDiff = new Button({ variant: 'primary', label: 'Показать diff' }).element
 
-    const close = () => {
-      this._closeConflictOverlay()
-    }
+    state.tab = target?.tab || null
+    state.resolve = null
+    const result = new Promise((resolve) => { state.resolve = resolve })
+    const cancel = () => this._settleConflict(state, 'cancel')
 
-    btnCancel.addEventListener('click', close)
-
-    btnOverwrite.addEventListener('click', async () => {
-      await this._doSaveFile(filePath, pendingContent)
-      close()
-    })
-
+    btnCancel.addEventListener('click', cancel)
+    btnOverwrite.addEventListener('click', () => this._settleConflict(state, 'overwrite'))
     btnDiff.addEventListener('click', () => {
-      this._showSaveConflictDiff(filePath, diskMtime, pendingContent, overlay, dialog)
+      this._showSaveConflictDiff(state, { filePath, diskMtime, pendingContent, target })
     })
-
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) close() })
 
     actions.append(btnCancel, btnOverwrite, btnDiff)
-    dialog.append(header, body, actions)
-    overlay.appendChild(dialog)
-    document.body.appendChild(overlay)
-    overlay._diffEditors = []
-    this._conflictOverlay = overlay
-    overlay._release = registerModal(overlay, dialog, { onClose: () => this._closeConflictOverlay() })
-    btnCancel.focus()
+    state.dialog.append(header, body, actions)
+    this._registerConflictModal(state, {
+      onDismiss: cancel,
+      initialFocus: btnCancel,
+    })
+    return result
   }
 
-  async _showSaveConflictDiff(filePath, diskMtime, pendingContent, overlay, dialog) {
-    const read = await this._api.fsReadFile(filePath)
-    if (!read.success) return
+  async _showSaveConflictDiff(state, { filePath, pendingContent, target = null }) {
+    if (this._conflict !== state || state.settled) return
+    let read
+    try {
+      read = await this._api.fsReadFile(filePath)
+    } catch (e) {
+      read = { success: false, error: e?.message || String(e) }
+    }
+    // Поздний ответ после закрытия/замены окна не должен ничего менять.
+    if (this._conflict !== state || state.settled) return
+    if (!read?.success) {
+      this._showConflictInlineError(state, read?.error ? `Не удалось прочитать файл: ${read.error}` : 'Не удалось прочитать файл с диска')
+      return
+    }
 
     const langExts = await getLanguageExtension(filePath)
+    if (this._conflict !== state || state.settled) return
+    if (!read?.success) return
 
+    const { dialog } = state
     dialog.innerHTML = ''
     dialog.classList.add('diff-mode')
 
     const header = document.createElement('div')
     header.className = 'conflict-dialog-header'
     header.textContent = 'Сравнение: ваши изменения vs версия на диске'
+    header.appendChild(this._createConflictCloseButton(state))
 
     const diffContainer = document.createElement('div')
     diffContainer.className = 'conflict-diff-container'
-
     const pair = document.createElement('div')
     pair.className = 'conflict-diff-pair'
 
@@ -1262,32 +1531,110 @@ export class EditorPanel {
 
     pair.append(currentPanel, diskPanel)
     diffContainer.appendChild(pair)
-
     this._syncDiffScroll(currentEditor, diskEditor)
-    overlay._diffEditors.push(currentEditor, diskEditor)
+    state.diffEditors.push(currentEditor, diskEditor)
 
     const actions = document.createElement('div')
     actions.className = 'conflict-dialog-actions'
-
     const btnCancel = new Button({ variant: 'default', label: 'Отменить' }).element
-
     const btnOverwrite = new Button({ variant: 'danger', label: 'Перезаписать' }).element
-
-    const close = () => {
-      currentEditor.destroy()
-      diskEditor.destroy()
-      overlay._diffEditors = []
-      this._closeConflictOverlay()
-    }
-
-    btnCancel.addEventListener('click', close)
-    btnOverwrite.addEventListener('click', async () => {
-      await this._doSaveFile(filePath, pendingContent)
-      close()
-    })
+    btnCancel.addEventListener('click', () => this._settleConflict(state, 'cancel'))
+    btnOverwrite.addEventListener('click', () => this._settleConflict(state, 'overwrite'))
 
     actions.append(btnCancel, btnOverwrite)
     dialog.append(header, diffContainer, actions)
+  }
+
+  _showConflictInlineError(state, message) {
+    const existing = state.dialog.querySelector('.conflict-dialog-error')
+    if (existing) { existing.textContent = message; return }
+    const errorEl = document.createElement('div')
+    errorEl.className = 'conflict-dialog-error'
+    errorEl.textContent = message
+    state.dialog.appendChild(errorEl)
+  }
+
+  _createConflictOverlay() {
+    this._closeConflictOverlay()
+    const overlay = document.createElement('div')
+    overlay.className = 'conflict-dialog-overlay'
+    const dialog = document.createElement('div')
+    dialog.className = 'conflict-dialog'
+    overlay.appendChild(dialog)
+    document.body.appendChild(overlay)
+    const state = {
+      overlay,
+      dialog,
+      release: null,
+      onOverlayClick: null,
+      diffEditors: [],
+      diffScrollCleanups: [],
+      settled: false,
+      resolve: null,
+      tab: null,
+    }
+    this._conflict = state
+    return state
+  }
+
+  _createConflictCloseButton(state) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'conflict-dialog-close'
+    btn.title = 'Отмена'
+    btn.setAttribute('aria-label', 'Отмена')
+    btn.textContent = '×'
+    btn.addEventListener('click', () => this._dismissConflict(state))
+    return btn
+  }
+
+  _dismissConflict(state) {
+    if (this._conflict !== state || state.settled) return
+    this._settleConflict(state, 'cancel')
+  }
+
+  _registerConflictModal(state, { onDismiss, initialFocus }) {
+    state.onOverlayClick = (e) => {
+      if (e.target === state.overlay) onDismiss()
+    }
+    state.overlay.addEventListener('click', state.onOverlayClick)
+    state.release = registerModal(state.overlay, state.dialog, {
+      onClose: () => onDismiss(),
+      initialFocus,
+    })
+    if (initialFocus?.focus) {
+      try { initialFocus.focus() } catch { /* detached */ }
+    }
+  }
+
+  _disposeConflictOverlay(state) {
+    if (!state) return
+    if (state.onOverlayClick) {
+      state.overlay.removeEventListener('click', state.onOverlayClick)
+      state.onOverlayClick = null
+    }
+    state.release?.()
+    state.release = null
+    for (const fn of state.diffScrollCleanups) {
+      try { fn() } catch { /* already cleaned */ }
+    }
+    state.diffScrollCleanups = []
+    for (const ed of state.diffEditors) {
+      try { ed.destroy() } catch { /* already destroyed */ }
+    }
+    state.diffEditors = []
+    state.overlay.remove()
+    if (this._conflict === state) this._conflict = null
+  }
+
+  _settleConflict(state, decision) {
+    if (!state || this._conflict !== state || state.settled) return
+    state.settled = true
+    const resolve = state.resolve
+    state.resolve = null
+    this._disposeConflictOverlay(state)
+    if (resolve) resolve(decision === 'overwrite' ? 'overwrite' : 'cancel')
+    this._focusActiveEditor()
   }
 
   _syncDiffScroll(editorA, editorB) {
@@ -1311,7 +1658,6 @@ export class EditorPanel {
 
       const userScrolledA = posA !== lastSetA
       const userScrolledB = posB !== lastSetB
-
       if (!userScrolledA && !userScrolledB) return
 
       const ratioA = posA / maxA
@@ -1340,11 +1686,8 @@ export class EditorPanel {
     scrollerA.addEventListener('scroll', onScroll, { passive: true })
     scrollerB.addEventListener('scroll', onScroll, { passive: true })
 
-    if (this._conflictOverlay) {
-      if (!this._conflictOverlay._diffScrollCleanups) {
-        this._conflictOverlay._diffScrollCleanups = []
-      }
-      this._conflictOverlay._diffScrollCleanups.push(
+    if (this._conflict) {
+      this._conflict.diffScrollCleanups.push(
         () => {
           scrollerA.removeEventListener('scroll', onScroll)
           scrollerB.removeEventListener('scroll', onScroll)
@@ -1355,21 +1698,18 @@ export class EditorPanel {
   }
 
   _closeConflictOverlay() {
-    if (this._conflictOverlay) {
-      this._conflictOverlay._release?.()
-      if (this._conflictOverlay._diffScrollCleanups) {
-        this._conflictOverlay._diffScrollCleanups.forEach((fn) => fn())
-      }
-      if (this._conflictOverlay._diffEditors) {
-        this._conflictOverlay._diffEditors.forEach((ed) => ed.destroy())
-      }
-      this._conflictOverlay.remove()
-      this._conflictOverlay = null
+    const state = this._conflict
+    if (!state) {
+      this._focusActiveEditor()
+      return
     }
-    if (this._activeFilePath) {
-      const tab = this._tabs.get(this._activeFilePath)
-      if (tab) tab.view.focus()
-    }
+    if (state.settled) return
+    state.settled = true
+    const resolve = state.resolve
+    state.resolve = null
+    this._disposeConflictOverlay(state)
+    if (resolve) resolve('cancel')
+    this._focusActiveEditor()
   }
 
   // — Diff gutter —
@@ -1513,39 +1853,93 @@ export class EditorPanel {
     ], x, y)
   }
 
-  _closeAllTabs() {
+  /** Снимок целей группы в текущем порядке; опорный путь должен существовать. */
+  _groupPaths(kind, anchorPath) {
     const keys = [...this._tabs.keys()]
-    for (const path of keys) {
-      const tab = this._tabs.get(path)
-      if (tab) { tab.modified = false; this._closeTab(path) }
+    if (keys.length === 0) return { paths: [], expectedKeys: keys }
+    if (kind === 'all') return { paths: keys, expectedKeys: keys }
+    if (kind === 'except') {
+      if (!this._tabs.has(anchorPath)) return { paths: [], expectedKeys: keys }
+      return { paths: keys.filter(k => k !== anchorPath), expectedKeys: keys }
     }
+    const index = keys.indexOf(anchorPath)
+    if (index < 0) return { paths: [], expectedKeys: keys }
+    if (kind === 'left') return { paths: keys.slice(0, index), expectedKeys: keys }
+    if (kind === 'right') return { paths: keys.slice(index + 1), expectedKeys: keys }
+    return { paths: [], expectedKeys: keys }
+  }
+
+  async _closeGroup(kind, anchorPath = null) {
+    const owner = this._ownerTab
+    if (!owner) return false
+    const { paths, expectedKeys } = this._groupPaths(kind, anchorPath)
+    if (paths.length === 0) return false
+    const entries = paths.map(filePath => ({ owner, filePath, tab: this._tabs.get(filePath) })).filter(e => e.tab)
+    if (entries.length === 0) return false
+    const snapshots = this.createCloseSnapshots(entries, {
+      getOwnerLabel: () => this._ownerLabel(owner),
+      isOwnerAlive: () => true,
+    })
+    const compositionCurrent = () => {
+      const now = [...this._tabs.keys()]
+      return now.length === expectedKeys.length && now.every((key, i) => key === expectedKeys[i])
+    }
+    const result = await this.prepareCloseSnapshots(snapshots, { compositionCurrent })
+    if (!result.ok) return false
+    if (!compositionCurrent()) return false
+    return this.finalizeCloseSnapshots(snapshots)
+  }
+
+  _ownerLabel(owner) {
+    if (!owner) return ''
+    if (owner.ssh) return owner.ssh.label || owner.folderName || 'SSH'
+    return 'Локальный терминал'
+  }
+
+  _closeAllTabs() {
+    return this._closeGroup('all')
   }
 
   _closeAllExcept(keepPath) {
-    const keys = [...this._tabs.keys()]
-    for (const path of keys) {
-      if (path === keepPath) continue
-      const tab = this._tabs.get(path)
-      if (tab) { tab.modified = false; this._closeTab(path) }
-    }
+    return this._closeGroup('except', keepPath)
   }
 
   _closeLeftOf(filePath) {
-    const keys = [...this._tabs.keys()]
-    const index = keys.indexOf(filePath)
-    for (let i = 0; i < index; i++) {
-      const tab = this._tabs.get(keys[i])
-      if (tab) { tab.modified = false; this._closeTab(keys[i]) }
-    }
+    return this._closeGroup('left', filePath)
   }
 
   _closeRightOf(filePath) {
-    const keys = [...this._tabs.keys()]
-    const index = keys.indexOf(filePath)
-    for (let i = keys.length - 1; i > index; i--) {
-      const tab = this._tabs.get(keys[i])
-      if (tab) { tab.modified = false; this._closeTab(keys[i]) }
+    return this._closeGroup('right', filePath)
+  }
+
+  async _requestGroupCloseDecision({ dirty, snapshots }) {
+    if (!this._confirmDialog) return 'cancel'
+    const paths = this._paths.current()
+    const counts = new Map()
+    for (const s of dirty) {
+      const name = paths.basename(s.filePath)
+      counts.set(name, (counts.get(name) || 0) + 1)
     }
+    const details = dirty.map(s => {
+      const name = paths.basename(s.filePath)
+      const ownerLabel = s.ownerLabel || this._ownerLabel(s.owner)
+      return counts.get(name) > 1
+        ? `${name} — ${ownerLabel}: ${s.filePath}`
+        : name
+    })
+    const message = `Есть несохранённые изменения в файлах: ${dirty.length}.`
+    const chosen = await this._confirmDialog.openActions({
+      title: 'Закрыть изменённые файлы?',
+      message,
+      details,
+      cancelId: 'cancel',
+      actions: [
+        { id: 'save', label: 'Сохранить все', variant: 'primary' },
+        { id: 'discard', label: 'Закрыть без сохранения', variant: 'danger' },
+        { id: 'cancel', label: 'Отмена', variant: 'default', cancel: true },
+      ],
+    })
+    return chosen || 'cancel'
   }
 
   _handleReorder(fromIndex, toIndex) {
@@ -1579,15 +1973,15 @@ export class EditorPanel {
     }
     this._tabs.clear()
     this._activeFilePath = null
+    this._ownerTab = null
 
     this._draggable.destroy()
     this._contextMenu.destroy()
     this._cleanupController?.abort()
     this._cleanupController = null
 
-    if (this._conflictOverlay) {
-      this._conflictOverlay.remove()
-      this._conflictOverlay = null
+    if (this._conflict) {
+      this._closeConflictOverlay()
     }
 
     this._panelEl = null

@@ -1,8 +1,8 @@
 // Backup preview, transactional import and one-step rollback for app settings.
 import { join } from 'path'
-import { readFile, mkdir, readdir } from 'fs/promises'
+import { readFile, mkdir } from 'fs/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { atomicWrite, createImportJournal } from './backup/import-journal.js'
+import { createImportJournal } from './backup/import-journal.js'
 import log from 'electron-log'
 import { CONFIG_DIR, loadConfig, writeConfigFile } from './config-loader.js'
 import { THEMES_DIR, readUserThemes, validateTheme } from './theme-loader.js'
@@ -14,8 +14,7 @@ import {
   inspectBackup,
   parseBackup,
 } from './backup/backup-format.js'
-
-const THEME_ID_RE = /^[A-Za-z0-9._-]+$/
+import { applyThemePlan, isSafeThemeId, planThemeImport, verifyThemePlan } from './backup/theme-import.js'
 
 let journal
 const getJournal = () => journal ??= createImportJournal(CONFIG_DIR())
@@ -32,16 +31,18 @@ export async function createBackup({ includeConnections = false, includePrivateK
   const { themes, warnings: themeWarnings } = await readUserThemes()
 
   let connections = null
+  let connectionWarnings = []
   if (includeConnections) {
     const built = await buildPortableConnections({ includePrivateKeys })
     connections = built.portable
+    connectionWarnings = built.warnings || []
   }
 
   return {
     payload: buildBackupPayload({ config, themes, connections }),
     themesCount: themes.length,
     connectionsCount: connections?.length || 0,
-    warnings: [...(configWarnings || []), ...themeWarnings],
+    warnings: [...(configWarnings || []), ...themeWarnings, ...connectionWarnings],
   }
 }
 
@@ -57,12 +58,17 @@ export function inspectBackupFile(contents) {
 
 function collectThemes(entries, warnings) {
   const valid = new Map()
+  const seen = new Set()
   for (const theme of entries || []) {
     const errors = validateTheme(theme, String(theme?.id || ''))
-    if (errors.length || !THEME_ID_RE.test(theme.id)) {
+    if (errors.length || !isSafeThemeId(theme.id)) {
       warnings.push('Пропущена некорректная тема: ' + String(theme?.name || theme?.id || 'без имени'))
       continue
     }
+    if (seen.has(theme.id)) {
+      throw new Error(`Тема с id «${theme.id}» встречается в файле несколько раз — импорт остановлен`)
+    }
+    seen.add(theme.id)
     valid.set(theme.id, theme)
   }
   return valid
@@ -73,7 +79,7 @@ export async function prepareBackupFile({ path, passphrase = '' }) {
   const warnings = []
   const config = mergeConfigWithDefaults(payload.config, warnings)
   const themes = collectThemes(payload.themes, warnings)
-  const existingThemes = await readThemeFileNames()
+  const themePlan = themes.size ? await planThemeImport({ themes, themesDir: THEMES_DIR() }) : null
   const readJson = async path => {
     try { return JSON.parse(await readFile(path, 'utf8')) } catch (e) {
       if (e.code === 'ENOENT' || e instanceof SyntaxError) return {}
@@ -86,50 +92,36 @@ export async function prepareBackupFile({ path, passphrase = '' }) {
   const ids = new Set((Array.isArray(existingConnections) ? existingConnections : []).map(r => r?.id))
   const summary = {
     sections: Object.keys(config).filter(key => key !== 'version' && !isDeepStrictEqual(config[key], previous?.[key])),
-    themes: { add: [...themes.keys()].filter(key => !existingThemes.has(key)).length, total: themes.size },
+    themes: {
+      add: themePlan ? themePlan.placements.filter(item => !item.existing).length : 0,
+      total: themePlan ? themePlan.placements.length : 0,
+    },
     ssh: { add: records.filter(r => !ids.has(r.id)).length, total: records.length },
     keys: records.filter(r => r.authType === 'privateKey' && !!r.secrets?.privateKeyPem).length,
     warnings: warnings.filter(warning => !warning.startsWith('Missing field')),
   }
-  return { plan: { config, themes, records, warnings: summary.warnings }, summary }
+  return { plan: { config, themes, records, warnings: summary.warnings, themePlan }, summary }
 }
 
-export async function applyBackupPlan({ config, themes, records, warnings }) {
-  return getJournal().run(records.length > 0, async () => {
+export async function applyBackupPlan({ config, themes, records, warnings, themePlan }, deps = {}) {
+  return getJournal().run(records.length > 0, async (last, tx) => {
+    if (themes?.size) {
+      await verifyThemePlan({ themes, themesDir: THEMES_DIR(), expected: themePlan, deps })
+    }
     await writeConfigFile(config)
-    if (themes.size) await mkdir(THEMES_DIR(), { recursive: true })
-    const existing = await readThemeFileNames()
-    for (const theme of themes.values()) {
-      const fileName = existing.get(theme.id) || theme.id + '.json'
-      await atomicWrite(join(THEMES_DIR(), fileName), JSON.stringify(theme, null, 2))
+    let themeCount = 0
+    if (themes?.size) {
+      await mkdir(THEMES_DIR(), { recursive: true })
+      themeCount = await applyThemePlan({
+        themes,
+        themesDir: THEMES_DIR(),
+        expected: themePlan,
+        deps,
+        tx,
+      })
     }
     const merged = records.length ? await mergePortableConnections(records) : { imported: 0, warnings: [] }
     log.info('settings-backup: import applied')
-    return { themes: themes.size, connections: merged.imported, warnings: [...warnings, ...merged.warnings] }
-  })
-}
-
-/**
- * Карта `id → имя файла` существующих тем: импорт перезаписывает файл темы с тем же id, даже если
- * он назван иначе (иначе рядом появился бы дубль id).
- * @returns {Promise<Map<string, string>>}
- */
-async function readThemeFileNames() {
-  const byId = new Map()
-  let entries
-  try {
-    entries = await readdir(THEMES_DIR())
-  } catch (e) {
-    if (e.code === 'ENOENT') return byId
-    throw e
-  }
-  for (const fileName of entries.filter(f => f.endsWith('.json'))) {
-    try {
-      const parsed = JSON.parse(await readFile(join(THEMES_DIR(), fileName), 'utf-8'))
-      if (typeof parsed?.id === 'string' && parsed.id) byId.set(parsed.id, fileName)
-    } catch {
-      // битый файл не участвует в upsert — его пропустит и loadThemes
-    }
-  }
-  return byId
+    return { themes: themeCount, connections: merged.imported, warnings: [...warnings, ...merged.warnings] }
+  }, { incremental: ['themes'] })
 }

@@ -49,6 +49,7 @@ class _TmuxHistoryPageState extends State<TmuxHistoryPage>
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
     setState(() {
       _loading = true;
       _error = null;

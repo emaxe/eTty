@@ -11,7 +11,9 @@
     "dist:linux": "node scripts/package-desktop.mjs linux",
     "postinstall": "install-electron && node scripts/rebuild-electron.mjs && node scripts/build-native.mjs",
     "build:native": "node scripts/build-native.mjs",
-    "smoke:electron": "node scripts/smoke-electron.mjs"
+    "smoke:electron": "node scripts/smoke-electron.mjs",
+    "test": "node scripts/test-desktop.mjs",
+    "test:electron": "node scripts/test-electron.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.1",

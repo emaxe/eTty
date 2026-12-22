@@ -9,17 +9,27 @@ if (!root || !profile) throw new Error('Use npm run smoke:electron')
 app.setPath('userData', profile)
 app.setPath('sessionData', profile)
 app.setAppPath(root)
-app.setPath('temp', profile)
+app.setPath('temp', process.env.TMPDIR)
+app.setPath('home', process.env.HOME)
 app.setPath('logs', join(profile, 'logs'))
-process.env.HOME = profile
-if (process.platform === 'win32') process.env.USERPROFILE = profile
-process.env.ZDOTDIR = profile
 mkdirSync(join(profile, 'logs'), { recursive: true })
 
 function fail(error) {
   console.error('[eTty smoke]', error)
   app.exit(1)
 }
+// Keep the success marker out of the typed command. A PTY may echo input
+// before running it. Windows PowerShell's encoded command also avoids
+// incompatible quoting rules in cmd.exe and PowerShell.
+const runtimeMarker = 'ETTY-RUNTIME-OK'
+const windowsProbe = 'powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ' +
+  Buffer.from("Write-Output ('ETTY-RUNTIME-' + 'OK')", 'utf16le').toString('base64')
+const unixProbe = "printf '%s%s\\n' ETTY-RUNTIME- OK"
+for (const probe of [windowsProbe, unixProbe]) {
+  assert.ok(!probe.includes(runtimeMarker), 'PTY probe must not echo the success marker')
+}
+const runtimeProbe = process.platform === 'win32' ? windowsProbe : unixProbe
+
 const guard = setTimeout(() => fail(new Error('Window or PTY timed out')), 35000)
 process.on('unhandledRejection', fail)
 process.on('uncaughtException', fail)
@@ -47,11 +57,11 @@ app.once('browser-window-created', (_, win) => {
             const off = api.onPtyData((source, data) => {
               if (source !== pid) return;
               output = (output + data).slice(-4096);
-              if (output.includes('ETTY-RUNTIME-OK')) resolve();
+              if (output.includes(${JSON.stringify(runtimeMarker)})) resolve();
             });
             cleanup = () => { clearTimeout(timeout); off?.(); };
             const cr = String.fromCharCode(13);
-            const command = ${process.platform === 'win32' ? JSON.stringify('echo ETTY-RUNTIME-OK') : JSON.stringify("printf '%s%s\\n' ETTY-RUNTIME- OK")};
+            const command = ${JSON.stringify(runtimeProbe)};
             api.ptyWrite(pid, command + cr);
           });
         } finally {

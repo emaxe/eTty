@@ -194,6 +194,165 @@ void main() {
       verify(session.close()).called(1);
     });
 
+    test('M1: таймаут открытия освобождает слот, поздний канал закрывается один раз', () async {
+      final limitedChannel = ExecChannel(clientSource: _FakeClientSource(client), maxConcurrent: 1);
+      final open = Completer<SSHSession>();
+      final lateSession = MockSSHSession();
+      final secondSession = MockSSHSession();
+      var calls = 0;
+      when(client.execute(any)).thenAnswer((_) {
+        calls++;
+        return calls == 1 ? open.future : Future.value(secondSession);
+      });
+      when(secondSession.stdout).thenAnswer((_) => const Stream<Uint8List>.empty());
+      when(secondSession.stderr).thenAnswer((_) => const Stream<Uint8List>.empty());
+      when(secondSession.stdin).thenReturn(StreamController<Uint8List>().sink);
+      when(secondSession.exitCode).thenReturn(0);
+      when(secondSession.exitSignal).thenReturn(null);
+      when(secondSession.done).thenAnswer((_) async {});
+
+      final first = await limitedChannel
+          .exec('hang-open', [], timeout: const Duration(milliseconds: 30))
+          .timeout(const Duration(seconds: 2));
+      expect(first.timedOut, isTrue);
+      expect(first.error, isNull);
+
+      final second = await limitedChannel
+          .exec('next', [], timeout: const Duration(seconds: 2))
+          .timeout(const Duration(seconds: 2));
+      expect(second.timedOut, isFalse);
+      expect(second.error, isNull);
+      expect(second.exitCode, 0);
+
+      open.complete(lateSession);
+      await Future<void>.delayed(Duration.zero);
+      verify(lateSession.close()).called(1);
+      verifyNever(lateSession.stdin);
+      verifyNever(lateSession.stdout);
+      verifyNever(lateSession.stderr);
+      verifyNever(lateSession.done);
+      verifyNever(client.close());
+    });
+
+    test('M1: поздняя ошибка открытия после таймаута поглощается', () async {
+      final open = Completer<SSHSession>();
+      when(client.execute(any)).thenAnswer((_) => open.future);
+      final result = await channel
+          .exec('hang', [], timeout: const Duration(milliseconds: 20))
+          .timeout(const Duration(seconds: 2));
+      expect(result.timedOut, isTrue);
+      open.completeError(StateError('late failure'));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
+
+    test('M2: общий бюджет открытия и завершения, зависший done не держит канал', () async {
+      final limitedChannel = ExecChannel(clientSource: _FakeClientSource(client), maxConcurrent: 1);
+      const timeout = Duration(milliseconds: 800);
+      final done = Completer<void>();
+      var closeCalls = 0;
+      var stdoutCancelled = 0;
+      var stderrCancelled = 0;
+      final stdoutController = StreamController<Uint8List>(onCancel: () {
+        stdoutCancelled++;
+      });
+      final stderrController = StreamController<Uint8List>(onCancel: () {
+        stderrCancelled++;
+      });
+      final stdinController = StreamController<Uint8List>();
+      addTearDown(() async {
+        await stdoutController.close();
+        await stderrController.close();
+        if (!stdinController.isClosed) await stdinController.close();
+      });
+      when(client.execute(any)).thenAnswer((_) async {
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        return session;
+      });
+      when(session.stdout).thenAnswer((_) => stdoutController.stream);
+      when(session.stderr).thenAnswer((_) => stderrController.stream);
+      when(session.stdin).thenReturn(stdinController.sink);
+      when(session.exitCode).thenReturn(null);
+      when(session.exitSignal).thenReturn(null);
+      when(session.done).thenAnswer((_) => done.future);
+      when(session.close()).thenAnswer((_) {
+        closeCalls++;
+      });
+
+      final stopwatch = Stopwatch()..start();
+      final result = await limitedChannel
+          .exec('slow', [], timeout: timeout)
+          .timeout(const Duration(seconds: 3));
+      stopwatch.stop();
+
+      expect(result.timedOut, isTrue);
+      expect(closeCalls, 1);
+      expect(stdoutCancelled, 1);
+      expect(stderrCancelled, 1);
+      expect(
+        stopwatch.elapsed,
+        lessThan(const Duration(milliseconds: 1000)),
+        reason: 'открытие и завершение делят один общий бюджет',
+      );
+    });
+
+    test('исключение записи stdin закрывает канал, отменяет подписки и таймер', () async {
+      var stdoutCancelled = 0;
+      var stderrCancelled = 0;
+      final watchedStdout = StreamController<Uint8List>(onCancel: () {
+        stdoutCancelled++;
+      });
+      final watchedStderr = StreamController<Uint8List>(onCancel: () {
+        stderrCancelled++;
+      });
+      final closedStdin = StreamController<Uint8List>();
+      closedStdin.stream.listen((_) {});
+      await closedStdin.close();
+      addTearDown(() async {
+        await watchedStdout.close();
+        await watchedStderr.close();
+      });
+      when(client.execute(any)).thenAnswer((_) async => session);
+      when(session.stdout).thenAnswer((_) => watchedStdout.stream);
+      when(session.stderr).thenAnswer((_) => watchedStderr.stream);
+      when(session.stdin).thenReturn(closedStdin.sink);
+      when(session.exitCode).thenReturn(null);
+      when(session.exitSignal).thenReturn(null);
+      var closeCalls = 0;
+      when(session.close()).thenAnswer((_) {
+        closeCalls++;
+      });
+
+      final result = await channel
+          .exec(
+            'cat',
+            [],
+            stdin: _bytes('payload'),
+            timeout: const Duration(milliseconds: 50),
+          )
+          .timeout(const Duration(seconds: 2));
+
+      expect(result.timedOut, isFalse);
+      expect(result.error, isNotNull);
+      expect(closeCalls, 1);
+      expect(stdoutCancelled, 1);
+      expect(stderrCancelled, 1);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(closeCalls, 1);
+    });
+
+    test('завершение до таймаута не считается таймаутом и отменяет таймер', () async {
+      wireSession(exitCode: 0);
+      final result = await channel.exec(
+        'quick',
+        [],
+        timeout: const Duration(milliseconds: 80),
+      );
+      expect(result.timedOut, isFalse);
+      expect(result.exitCode, 0);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      verifyNever(session.close());
+    });
+
     test('client.execute() бросает — возвращается error, не исключение', () async {
       when(client.execute(any)).thenThrow(Exception('channel open failed'));
 
