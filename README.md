@@ -11,7 +11,7 @@
   <a href="https://github.com/emaxe/eTty/commits"><img src="https://img.shields.io/github/last-commit/emaxe/eTty" alt="Last commit" /></a>
   <a href="https://github.com/emaxe/eTty/actions/workflows/mobile.yml"><img src="https://github.com/emaxe/eTty/actions/workflows/mobile.yml/badge.svg" alt="Mobile CI" /></a>
   <a href="https://github.com/emaxe/eTty/actions/workflows/release.yml"><img src="https://github.com/emaxe/eTty/actions/workflows/release.yml/badge.svg" alt="Release build" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-0.9.6-blue" alt="Changelog" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-0.9.7-blue" alt="Changelog" /></a>
 </p>
 
 Modern terminal emulator built with Electron — file tree, code editor, Git integration and AI agents. Lightweight, fast, and feature-rich.
@@ -121,6 +121,7 @@ Local observation is restricted to eTty-owned PTYs. Windows and direct SSH may l
 - **Clickable file paths** — Cmd/Ctrl+Click a path in the editor (backtick-wrapped, markdown link, `./relative`, or absolute) to open it
 - **Resizable** editor panel
 - **Scroll position preserved** — switching between open file tabs, or between terminal tabs, restores each file's exact scroll position (CodeMirror scroll snapshot)
+- **Draft recovery** — unsaved buffers for local and SSH files can be encrypted with the OS secure storage and restored after a crash; local files and SSH are enabled independently in Settings → Draft recovery (details below)
 
 ### Git Integration
 
@@ -212,6 +213,7 @@ Local observation is restricted to eTty-owned PTYs. Windows and direct SSH may l
 - **macOS, Windows, Linux** — native window controls and shell resolution per platform
 - **Shell auto-detection** — resolves the login shell and its `PATH` correctly even when launched from a GUI (Dock/Start Menu), not just from a terminal
 - **Windows first-class** — PowerShell 7 / Windows PowerShell 5.1 / Git Bash / `cmd.exe` with cwd sync (OSC 7), busy indicator (OSC 133), node version reporting and per-tab history; Windows paths, agent detection and the remote file tree work without a POSIX shell anywhere
+- **Window state** — window size and maximized state are restored across launches (`window-state.json`); on Windows fractional-DPI rounding is compensated so the window keeps its size on restart and while moving
 
 ## Mobile app (iOS / Android)
 
@@ -223,6 +225,8 @@ Local observation is restricted to eTty-owned PTYs. Windows and direct SSH may l
 - **Bidirectional clipboard** — TUI apps copy to system clipboard via OSC 52; radial command wheel features a built-in "Clipboard" group with `Paste` (bracketed paste) and `Copy` (terminal selection to clipboard)
 - **Floating action button** — a draggable button over the terminal: tap sends Shift+Enter, double-tap pastes from the clipboard, long-press opens a grid panel of your own actions (keys, `Paste`, `Copy`, `Attach file`); enablement, tap bindings, panel contents and position live in Settings → Floating button
 - **Touch gestures in the terminal** — one-finger scroll (tmux history, mouse wheel for TUI apps — Page Up/Down on full-screen TUIs including alternate-screen apps that enable DECSET 1007, local scrollback), two-finger swipe sends an arrow key, tap clicks in mouse-aware TUIs (htop, mc, vim), long-press selects text, a plain three-finger tap opens the quick-action wheel (Ctrl+C, Esc, Shift+Tab, Ctrl+O, Ctrl+D, Ctrl+L, attach a photo/file — pick a sector with a tap), two-finger double-tap opens a two-level wheel of your own commands (Settings → Quick commands); a key row above the keyboard has Esc, Tab, arrows, modifiers and Shift+Enter
+- **Output search and tmux history** — the magnifier under the terminal searches local output (up to 5000 lines) or the visible TUI screen case-insensitively, arrows cycle matches, the position is kept while new output arrives with a "back to latest output" button; in tmux, "Open tmux history" opens a snapshot of the active pane's last 2000 saved lines with its own search, without sending keys or changing the running session
+- **Multiline draft** — a pencil button opens a per-tab multiline editor synced with the system clipboard; closing the editor sends nothing, "Paste to terminal" does not add Enter, and multiline text and tabs are inserted only when the program supports bracketed paste
 - **Security** — biometric lock (Android `FlutterFragmentActivity` / iOS Face ID/Touch ID); secrets in the OS secure storage; import of desktop connections via `.ettyx`
 
 Build and run instructions: [mobile/README.md](mobile/README.md).
@@ -299,7 +303,7 @@ npm run test:electron
 - Electron E2E tests multi-file save/cancel, external file conflicts, graceful window close and restoration of two terminals. They launch with a temporary profile and synthetic files; no personal SSH sessions are used. Run after building.
 - On Linux without a display, install Xvfb, xauth and the Electron runtime libraries and run `xvfb-run -a npm run smoke:electron` and `xvfb-run -a npm run test:electron`. Do not disable the Chromium sandbox to work around missing prerequisites.
 
-Desktop CI runs on PRs and pushes to main: full JS tests on Linux, build/smoke on Linux, macOS and Windows, and E2E on Linux. Mobile CI runs the golden fixture check and Flutter analyze/tests separately. Release packaging is unchanged.
+Desktop CI runs on PRs and pushes to main: full JS tests on Linux, build/smoke on Linux, macOS and Windows, and E2E on Linux. Mobile CI runs the golden fixture check and Flutter analyze/tests separately. The Release workflow runs on a published GitHub Release (or manual `workflow_dispatch`) and publishes Windows x64 NSIS, macOS arm64/x64 DMG and Android APK artifacts.
 
 ### Draft recovery (desktop)
 
@@ -416,6 +420,8 @@ All user data is stored in `~/.config/eTty/` (Electron `userData`):
 | `history/global.zsh_history` | Shared command history (5000 lines) |
 | `history/tabs/<id>.zsh_history` | Per-tab command history |
 | `backups/<timestamp>/` | Snapshot of `config.json` and `themes/` taken before a settings-backup import (manual rollback) |
+| `window-state.json` | Window size and maximized state restored on launch |
+| `eTty/drafts/` | Encrypted editor draft snapshots for local and SSH files, excluded from portable backups |
 
 ## Notes
 
