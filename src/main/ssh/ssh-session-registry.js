@@ -29,11 +29,15 @@ export class SshSessionRegistry {
    * @param {string} connectionId
    * @returns {import('./ssh-control-channel.js').SshControlChannel|null}
    */
-  findLiveChannelFor(connectionId) {
+  findLiveSessionFor(connectionId) {
     for (const session of this._sessions.values()) {
-      if (session.connectionId === connectionId) return session.channel
+      if (session.connectionId === connectionId && session.channel) return session
     }
     return null
+  }
+
+  findLiveChannelFor(connectionId) {
+    return this.findLiveSessionFor(connectionId)?.channel || null
   }
 
   /** tmux-сокет/сессия вкладки — нужны для повторного ресинка состояния панели (см. pty-handlers.js). */

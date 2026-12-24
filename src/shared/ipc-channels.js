@@ -23,6 +23,7 @@ export const IPC_CHANNELS = Object.freeze({
   PTY_WRITE: 'pty:write',
   PTY_RESIZE: 'pty:resize',
   PTY_KILL: 'pty:kill',
+  PTY_AGENT_PROCESSES: 'pty:agent-processes',
   PTY_DATA: 'pty:data',
   PTY_EXIT: 'pty:exit',
 

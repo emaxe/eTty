@@ -4,6 +4,7 @@ import { autoUpdater } from 'electron-updater'
 import { join } from 'path'
 import { IPC_CHANNELS } from '../../shared/ipc-channels.js'
 import { AppCloseController, EXPORT_TAB_STATE_EXPRESSION } from './app-close-controller.js'
+import { WINDOW_DEFAULTS } from '../window-state.js'
 
 /**
  * Manages application lifecycle: window, menu, state persistence, updater.
@@ -19,8 +20,9 @@ export class AppService {
    * @param {Function} deps.loadSettings
    * @param {Function} deps.saveSettings
    * @param {import('../ssh/ssh-connection-master-registry.js').SshConnectionMasterRegistry} [deps.sshConnectionMasters]
+   * @param {Function} [deps.createWindowState] Windows-only factory, called after app.whenReady()
    */
-  constructor({ ptyManager, fileManager, historyManager, agentService, tabState, loadSettings, saveSettings, sshConnectionMasters }) {
+  constructor({ ptyManager, fileManager, historyManager, agentService, tabState, loadSettings, saveSettings, sshConnectionMasters, createWindowState }) {
     this._ptyManager = ptyManager
     this._fileManager = fileManager
     this._historyManager = historyManager
@@ -29,6 +31,7 @@ export class AppService {
     this._loadSettings = loadSettings
     this._saveSettings = saveSettings
     this._sshConnectionMasters = sshConnectionMasters
+    this._createWindowState = createWindowState
     this._mainWindow = null
     this._closeController = new AppCloseController({
       getWindow: () => this._mainWindow,
@@ -53,11 +56,11 @@ export class AppService {
 
   createWindow() {
     const isMac = process.platform === 'darwin'
+    const windowState = this._createWindowState?.()
+    const loaded = windowState?.load()
     const mainWindow = new BrowserWindow({
-      width: 900,
-      height: 600,
-      minWidth: 400,
-      minHeight: 300,
+      ...WINDOW_DEFAULTS,
+      ...loaded?.options,
       frame: false,
       // Фон до первой отрисовки: по системной схеме, чтобы не было белой вспышки на тёмной теме
       backgroundColor: nativeTheme.shouldUseDarkColors ? '#161616' : '#ffffff',
@@ -69,14 +72,25 @@ export class AppService {
       }
     })
 
-    if (process.env.ELECTRON_RENDERER_URL) {
-      mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
-    } else {
-      mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
-    }
+    const load = () => process.env.ELECTRON_RENDERER_URL
+      ? mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+      : mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
 
-    this._mainWindow = mainWindow
-    this._setupWindowEvents(mainWindow)
+    if (windowState) {
+      // Windows: observe maximize and close before loading the renderer.
+      this._mainWindow = mainWindow
+      this._setupWindowEvents(mainWindow)
+      const reveal = windowState.attach(mainWindow, loaded.state)
+      load().catch(error => {
+        log.warn('window-state: window load failed', error.message)
+        reveal()
+      })
+    } else {
+      // Preserve the existing creation and show sequence on macOS/Linux.
+      load()
+      this._mainWindow = mainWindow
+      this._setupWindowEvents(mainWindow)
+    }
     this._buildMenu()
     return mainWindow
   }
@@ -118,10 +132,11 @@ export class AppService {
     }
   }
 
-  _teardownResources() {
-    this._ptyManager.killAll()
+  async _teardownResources() {
+    const drained = this._ptyManager.killAll()
     this._fileManager.unwatchAll()
     this._sshConnectionMasters?.disposeAll()
+    await drained
   }
 
   async startAgentAutoRefresh() {

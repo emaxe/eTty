@@ -1,4 +1,4 @@
-import { IS_MAC } from '../../core/platform.js'
+import { IS_MAC, IS_WIN } from '../../core/platform.js'
 
 /**
  * Handles custom keyboard events for a terminal:
@@ -11,10 +11,12 @@ export class TerminalKeyboardHandler {
    * @param {Object} ptyApi — object with `write(pid, data)` method
    * @param {Function} getKeyboardMode — (pid) => 'kitty' | 'newline' | 'ctrl-j'
    * @param {Function} [onCtrlV] — () => boolean; true, если Ctrl+V обработан (вставка картинки в SSH)
+   * @param {Function} [onTextPaste] — Windows text paste callback
    */
-  constructor(ptyApi, getKeyboardMode, onCtrlV) {
+  constructor(ptyApi, getKeyboardMode, onCtrlV, onTextPaste) {
     this._ptyApi = ptyApi
     this._onCtrlV = onCtrlV || null
+    this._onTextPaste = onTextPaste || null
     this._getKeyboardMode = getKeyboardMode || (() => 'kitty')
     this._term = null
   }
@@ -38,6 +40,7 @@ export class TerminalKeyboardHandler {
     }
     this._ptyApi = null
     this._onCtrlV = null
+    this._onTextPaste = null
   }
 
   _handleKeyEvent(event, pid) {
@@ -70,21 +73,42 @@ export class TerminalKeyboardHandler {
     // - macOS: Cmd+C (if term has selection)
     // - All platforms: Ctrl+Shift+C
     // - Windows/Linux: Ctrl+C (if term has selection, avoids SIGINT)
-    if (event.key === 'c' || event.key === 'C') {
+    if (event.key === 'c' || event.key === 'C' || (IS_WIN && event.code === 'KeyC')) {
       const isCopyCombo =
         (IS_MAC && event.metaKey && !event.ctrlKey && !event.altKey) ||
         (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) ||
         (!IS_MAC && event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && this._term?.hasSelection())
 
-      if (isCopyCombo && this._term?.hasSelection()) {
+      if (isCopyCombo && !(IS_WIN && event.getModifierState?.('AltGraph')) && this._term?.hasSelection()) {
         if (event.type === 'keydown') {
+          // Windows must consume the browser action as well as xterm's key.
+          if (IS_WIN) event.preventDefault()
           const text = this._term.getSelection()
           if (text) {
-            navigator.clipboard?.writeText?.(text).catch((e) => console.warn('[terminal] copy to clipboard failed:', e))
+            const failed = () => console.warn('[terminal] copy to clipboard failed')
+            try {
+              Promise.resolve(navigator.clipboard?.writeText?.(text)).catch(failed)
+            } catch {
+              failed()
+            }
           }
         }
         return false
       }
+    }
+
+    // xterm 5.5 maps Ctrl+V to ^V before the browser paste can run.
+    // Consume this gesture once; the text path delegates framing to term.paste.
+    if (
+      IS_WIN && this._onTextPaste &&
+      (event.code === 'KeyV' || event.key === 'v' || event.key === 'V') &&
+      event.ctrlKey && !event.altKey && !event.metaKey && !event.getModifierState?.('AltGraph')
+    ) {
+      if (event.type === 'keydown') {
+        event.preventDefault()
+        if (!event.repeat) this._onTextPaste()
+      }
+      return false
     }
 
     // Ctrl+V с картинкой в буфере (SSH-вкладка): xterm.js отправил бы голый ^V, а удалённый агент

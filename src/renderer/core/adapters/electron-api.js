@@ -19,6 +19,7 @@ export class ElectronApiAdapter {
   ptyWrite(pid, data) { this._api.ptyWrite(pid, data) }
   ptyResize(pid, cols, rows) { this._api.ptyResize(pid, cols, rows) }
   ptyKill(pid) { this._api.ptyKill(pid) }
+  ptyAgentProcesses(targets) { return this._api.ptyAgentProcesses(targets) }
   onPtyData(fn) { return this._on('ptyData', fn) }
   onPtyExit(fn) { return this._on('ptyExit', fn) }
 
@@ -150,7 +151,7 @@ export class ElectronApiAdapter {
   onSshTmuxMissing(fn) { return this._on('sshTmuxMissing', fn) }
   sshMasterAcquire(connectionId) { return this._api.sshMasterAcquire(connectionId) }
   sshMasterRelease(connectionId) { return this._api.sshMasterRelease(connectionId) }
-  sshSessionsList(connectionId, force) { return this._api.sshSessionsList(connectionId, force) }
+  sshSessionsList(connectionId, force, agentMetadata) { return this._api.sshSessionsList(connectionId, force, agentMetadata) }
   sshSessionKill(connectionId, name) { return this._api.sshSessionKill(connectionId, name) }
   sshSessionRename(connectionId, name, newName) { return this._api.sshSessionRename(connectionId, name, newName) }
 

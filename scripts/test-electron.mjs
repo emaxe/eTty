@@ -20,6 +20,7 @@ try {
     writeFileSync(join(home, name + '.txt'), name + ' original')
   }
 
+  if (!process.argv.includes('--agent-only') && !process.argv.includes('--osc-only')) {
   for (const phase of ['edit-and-close', 'restore']) {
     console.log('[eTty E2E] Launch:', phase)
     const env = {
@@ -84,6 +85,31 @@ try {
       if(phase==='draft-discard')assert.equal(readFileSync(join(home,'discard.txt'),'utf8'),'discard original')
     }
   }
+  }
+  // R03: separate disposable profile; no real agent sessions or terminal-screen reads.
+  if (!process.argv.includes('--osc-only')) {
+  const agentProfile = join(sandbox, 'agent-profile')
+  mkdirSync(agentProfile)
+  console.log('[eTty E2E] Launch: agent-center')
+  const agentEnv={...process.env,ETTY_E2E_ROOT:root,ETTY_E2E_PROFILE:agentProfile,ETTY_E2E_PHASE:'agent-center',
+    HOME:home,USERPROFILE:home,ZDOTDIR:home,TMPDIR:temp,TEMP:temp,TMP:temp,
+    XDG_CONFIG_HOME:join(agentProfile,'config'),XDG_CACHE_HOME:join(agentProfile,'cache'),XDG_DATA_HOME:join(agentProfile,'data')}
+  delete agentEnv.ELECTRON_RUN_AS_NODE;delete agentEnv.ELECTRON_RENDERER_URL
+  const agentResult=spawnSync(require('electron'),[join(root,'scripts','test-electron.cjs')],{cwd:root,env:agentEnv,stdio:'inherit',timeout:90000,killSignal:'SIGKILL',shell:false})
+  if(agentResult.error)throw agentResult.error
+  assert.equal(agentResult.status,0);assert.equal(agentResult.signal,null)
+  }
+  // R03.6: OSC 7501 synthetic fixtures in a fresh disposable profile.
+  const oscProfile = join(sandbox, 'osc-profile')
+  mkdirSync(oscProfile)
+  console.log('[eTty E2E] Launch: osc7501')
+  const oscEnv={...process.env,ETTY_E2E_ROOT:root,ETTY_E2E_PROFILE:oscProfile,ETTY_E2E_PHASE:'osc7501',ETTY_E2E_NODE:process.execPath,
+    HOME:home,USERPROFILE:home,ZDOTDIR:home,TMPDIR:temp,TEMP:temp,TMP:temp,
+    XDG_CONFIG_HOME:join(oscProfile,'config'),XDG_CACHE_HOME:join(oscProfile,'cache'),XDG_DATA_HOME:join(oscProfile,'data')}
+  delete oscEnv.ELECTRON_RUN_AS_NODE;delete oscEnv.ELECTRON_RENDERER_URL
+  const oscResult=spawnSync(require('electron'),[join(root,'scripts','test-electron.cjs')],{cwd:root,env:oscEnv,stdio:'inherit',timeout:120000,killSignal:'SIGKILL',shell:false})
+  if(oscResult.error)throw oscResult.error
+  assert.equal(oscResult.status,0);assert.equal(oscResult.signal,null)
   console.log('[eTty E2E] All scenarios passed')
 } catch (error) {
   console.error('[eTty E2E]', error)

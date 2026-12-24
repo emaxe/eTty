@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   ptyWrite: (pid, data) => ipcRenderer.send(IPC_CHANNELS.PTY_WRITE, { pid, data }),
   ptyResize: (pid, cols, rows) => ipcRenderer.send(IPC_CHANNELS.PTY_RESIZE, { pid, cols, rows }),
   ptyKill: (pid) => ipcRenderer.invoke(IPC_CHANNELS.PTY_KILL, pid),
+  ptyAgentProcesses: targets => ipcRenderer.invoke(IPC_CHANNELS.PTY_AGENT_PROCESSES, targets),
   onPtyData: (cb) => onIPC(IPC_CHANNELS.PTY_DATA, (_, { pid, data }) => cb(pid, data)),
   onPtyExit: (cb) => onIPC(IPC_CHANNELS.PTY_EXIT, (_, info) => cb(info)),
   getHomedir: () => ipcRenderer.invoke(IPC_CHANNELS.APP_HOMEDIR),
@@ -128,7 +129,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onSshTmuxMissing: (cb) => onIPC(IPC_CHANNELS.SSH_TMUX_MISSING, (_, info) => cb(info)),
   sshMasterAcquire: (connectionId) => ipcRenderer.invoke(IPC_CHANNELS.SSH_MASTER_ACQUIRE, connectionId),
   sshMasterRelease: (connectionId) => ipcRenderer.send(IPC_CHANNELS.SSH_MASTER_RELEASE, connectionId),
-  sshSessionsList: (connectionId, force) => ipcRenderer.invoke(IPC_CHANNELS.SSH_SESSIONS_LIST, connectionId, force),
+  sshSessionsList: (connectionId, force, agentMetadata) => ipcRenderer.invoke(IPC_CHANNELS.SSH_SESSIONS_LIST, connectionId, force, agentMetadata),
   sshSessionKill: (connectionId, name) => ipcRenderer.invoke(IPC_CHANNELS.SSH_SESSION_KILL, { connectionId, name }),
   sshSessionRename: (connectionId, name, newName) => ipcRenderer.invoke(IPC_CHANNELS.SSH_SESSION_RENAME, { connectionId, name, newName }),
 })

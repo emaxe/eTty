@@ -1,4 +1,4 @@
-const { app, dialog } = require('electron')
+const { app, dialog, ipcMain } = require('electron')
 const assert = require('node:assert/strict')
 const { mkdirSync, readFileSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
@@ -133,6 +133,117 @@ app.once('browser-window-created', (_, win) => {
       })()`);
       assert.equal(sessionCheck, true)
       console.log('[eTty smoke] sessions list, filter and local resume OK')
+      // R10: exercise the real renderer handlers with deliberately delayed
+      // position replies. Intercept moves in this disposable Electron only.
+      const getPositionChannel = 'window:get-position'
+      const moveChannel = 'window:move'
+      const originalMoveListeners = ipcMain.listeners(moveChannel)
+      win.setIgnoreMouseEvents(true)
+      const pendingPositions = []
+      const moves = []
+      ipcMain.removeHandler(getPositionChannel)
+      ipcMain.handle(getPositionChannel, () => new Promise(resolve => pendingPositions.push(resolve)))
+      ipcMain.removeAllListeners(moveChannel)
+      ipcMain.on(moveChannel, (_, position) => moves.push(position))
+      const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+      const waitFor = async (condition, label) => {
+        for (let n = 0; n < 100; n++) {
+          if (condition()) return
+          await delay(20)
+        }
+        throw new Error('R10: ' + label)
+      }
+      const mouse = (type, x, y, buttons, target = 'document') => win.webContents.executeJavaScript(
+        target + '.dispatchEvent(new MouseEvent(' + JSON.stringify(type) + ',{bubbles:true,button:0,buttons:' + buttons + ',screenX:' + x + ',screenY:' + y + '}))'
+      )
+      const titlebar = 'document.getElementById("titlebar")'
+      const start = async (x, y, target = titlebar) => {
+        const count = pendingPositions.length
+        await mouse('mousedown', x, y, 1, target)
+        await waitFor(() => pendingPositions.length > count, 'position requested')
+        return pendingPositions.pop()
+      }
+      try {
+        const late = await start(100, 100)
+        await mouse('mouseup', 100, 100, 0)
+        late([50, 60])
+        await delay(80)
+        await mouse('mousemove', 130, 120, 0)
+        await delay(80)
+        assert.equal(moves.length, 0, 'R10: release before IPC reply must not move window')
+
+        const old = await start(100, 100)
+        await mouse('mouseup', 100, 100, 0)
+        const current = await start(200, 300, 'document.getElementById("tab-bar")')
+        current([500, 600])
+        await delay(80)
+        old([1, 2])
+        await delay(80)
+        await mouse('mousemove', 220, 330, 1)
+        await waitFor(() => moves.length === 1, 'valid latest gesture moves once')
+        assert.deepEqual(moves[0], { x: 520, y: 630 })
+        await mouse('mousemove', 225, 335, 1)
+        await waitFor(() => moves.length === 2, 'repeated move')
+        assert.deepEqual(moves[1], { x: 525, y: 635 })
+        await mouse('mouseup', 225, 335, 0)
+        await mouse('mousemove', 250, 350, 0)
+        await delay(80)
+        assert.equal(moves.length, 2)
+
+        const blurred = await start(100, 100)
+        await win.webContents.executeJavaScript('window.dispatchEvent(new Event("blur"))')
+        blurred([100, 100])
+        await delay(80)
+        await mouse('mousemove', 120, 120, 1)
+        await delay(80)
+        assert.equal(moves.length, 2, 'R10: blur invalidates pending drag')
+        await mouse('mouseup', 120, 120, 0)
+        console.log('[eTty smoke] R10 titlebar late release, old reply, blur and repeated moves OK')
+      } finally {
+        ipcMain.removeHandler(getPositionChannel)
+        ipcMain.handle(getPositionChannel, () => win.getPosition())
+        ipcMain.removeAllListeners(moveChannel)
+        originalMoveListeners.forEach(listener => ipcMain.on(moveChannel, listener))
+        win.setIgnoreMouseEvents(false)
+      }
+      if (process.platform !== 'win32') {
+        const utf8Check = await win.webContents.executeJavaScript(`(async () => {
+          const tab = window.__tabBar.getActive();
+          const term = tab.term;
+          const expected = 'Привет, ёж';
+          const code = [0xd0,0x9f,0xd1,0x80,0xd0,0xb8,0xd0,0xb2,0xd0,0xb5,0xd1,0x82,0x2c,0x20,0xd1,0x91,0xd0,0xb6,0x0a];
+          const command = "printf '" + code.map(b => String.fromCharCode(92) + b.toString(8).padStart(3,'0')).join('') + "'";
+          window.electronAPI.ptyWrite(tab.pid, command + String.fromCharCode(13));
+          let row = -1;
+          for (let attempt = 0; attempt < 100 && row < 0; attempt++) {
+            for (let i = 0; i < term.buffer.active.length; i++) {
+              if (term.buffer.active.getLine(i)?.translateToString(true) === expected) { row = i; break; }
+            }
+            if (row < 0) await new Promise(resolve => setTimeout(resolve, 30));
+          }
+          if (row < 0) throw new Error('R10: UTF-8 control line not displayed');
+          term.select(0, row, expected.length);
+          if (term.getSelection() !== expected) throw new Error('R10: selection lost Cyrillic');
+          term.clearSelection();
+          const originalBracketed = term.modes.bracketedPasteMode;
+          const esc = String.fromCharCode(27);
+          const data = [];
+          const subscription = term.onData(value => data.push(value));
+          try {
+            await new Promise(resolve => term.write(esc + '[?2004h', resolve));
+            term.paste('# Привет, ёж 123' + String.fromCharCode(10) + '# тест');
+            const expectedPaste = esc + '[200~# Привет, ёж 123' + String.fromCharCode(13) + '# тест' + esc + '[201~';
+            if (data.length !== 1 || data[0] !== expectedPaste) throw new Error('R10: wrong xterm paste framing');
+            return true;
+          } finally {
+            subscription.dispose();
+            if (!originalBracketed) await new Promise(resolve => term.write(esc + '[?2004l', resolve));
+            window.electronAPI.ptyWrite(tab.pid, String.fromCharCode(3));
+          }
+        })()`)
+        assert.equal(utf8Check, true)
+        console.log('[eTty smoke] R10 native Unicode output, xterm selection and bracketed paste OK')
+      }
       clearTimeout(guard)
       console.log('[eTty smoke] window, preload and terminal OK:', process.versions.electron, process.arch)
       app.quit()

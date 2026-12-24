@@ -23,6 +23,7 @@ export class TerminalWheelHandler {
     this._pid = null
     this._isTmux = false
     this._accumPx = 0
+    this._binding = null
   }
 
   /**
@@ -31,21 +32,27 @@ export class TerminalWheelHandler {
    * @param {{ isTmux: boolean }} opts
    */
   attach(term, pid, { isTmux }) {
+    this.detach()
+    const binding = {}
+    this._binding = binding
     this._term = term
     this._pid = pid
     this._isTmux = isTmux
     this._accumPx = 0
-    term.attachCustomWheelEventHandler((event) => this._handleWheel(event))
+    term.attachCustomWheelEventHandler(event => this._binding === binding ? this._handleWheel(event) : true)
   }
 
   detach() {
     this._term?.attachCustomWheelEventHandler(null)
     this._term = null
     this._pid = null
+    this._binding = null
+    this._isTmux = false
+    this._accumPx = 0
   }
 
   _handleWheel(event) {
-    if (!this._isTmux) return true
+    if (!this._isTmux || this._pid == null || !this._term) return true
     // Приложение в панели уже владеет мышью (vim/htop/агент с собственным UI) — не мешаем,
     // xterm.js перешлёт колесо ему как обычному mouse-report, ровно как в локальной вкладке.
     if (this._term?.modes?.mouseTrackingMode && this._term.modes.mouseTrackingMode !== 'none') return true

@@ -26,6 +26,7 @@ import { loadSettings, saveSettings } from './settings-store'
 import * as settingsBackup from './settings-backup.js'
 import * as sshStore from './ssh-store.js'
 import { AppService } from './services/app-service.js'
+import { WindowState } from './window-state.js'
 import { TrackpadGestureService } from './services/trackpad-gesture-service.js'
 import {
   registerDraftHandlers,
@@ -67,6 +68,11 @@ const appService = new AppService({
   loadSettings,
   saveSettings,
   sshConnectionMasters,
+  createWindowState: process.platform === 'win32' ? () => new WindowState({
+    file: path.join(app.getPath('userData'), 'window-state.json'),
+    getWorkArea: () => screen.getPrimaryDisplay().workArea,
+    log
+  }) : null,
 })
 
 let draftStore=null
@@ -165,6 +171,12 @@ app.on('window-all-closed', () => {
 })
 
 app.on('will-quit',e=>{
+  // app.quit() does not necessarily emit window-all-closed (macOS).
+  trackpadService?.dispose()
+  if (diagnosticsInterval) {
+    clearInterval(diagnosticsInterval)
+    diagnosticsInterval = null
+  }
   if(closeDrafts){e.preventDefault();const pending=closeDrafts;closeDrafts=null;pending.finally(()=>app.quit())}
 })
 

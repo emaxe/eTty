@@ -21,7 +21,7 @@ function setup({ startOk = true, withAddon = true } = {}) {
   const svc = new TrackpadGestureService({
     getWindow: () => win, app, powerMonitor, screen, log, addonLoader: () => (withAddon ? addon : null)
   })
-  return { svc, calls, state, app, powerMonitor, screen, frame: (contacts) => frameCb(1, contacts) }
+  return { svc, calls, state, app, powerMonitor, screen, frame: (contacts) => frameCb(1, contacts), getFrame: () => frameCb }
 }
 
 const { RESUME_RESTART_DELAY_MS, REARM_DELAYS_MS, RETRY_DELAYS_MS, RETRY_MAX_ATTEMPTS } = TRACKPAD_SERVICE_CONFIG
@@ -180,4 +180,30 @@ test('dispose снимает слушателей и все таймеры', (t)
   const started = calls.start
   t.mock.timers.tick(600000)
   assert.equal(calls.start, started)
+})
+
+test('late native frame after dispose cannot recreate a timer or finger state', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { svc, calls, frame } = setup()
+  svc.setEnabled(true)
+  svc.dispose()
+  svc.dispose()
+  frame([[1, 0.5, 0.5]])
+  assert.equal(svc._fingers, 0)
+  assert.equal(svc._stuckTimer, null)
+  t.mock.timers.tick(TRACKPAD_SERVICE_CONFIG.STUCK_CONTACT_MS * 2)
+  assert.deepEqual(calls, { start: 1, stop: 1 })
+})
+
+
+test('native callback from a previous generation cannot mutate new generation', (t)=> {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {svc,calls,getFrame}=setup()
+  svc.setEnabled(true);const old=getFrame()
+  svc.setEnabled(true)
+  old(1,[[1,0.5,0.5]])
+  assert.equal(svc._fingers,0)
+  assert.equal(svc._stuckTimer,null)
+  assert.deepEqual(calls,{start:2,stop:1})
+  svc.dispose()
 })

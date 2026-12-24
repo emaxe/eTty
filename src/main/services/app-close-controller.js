@@ -89,7 +89,12 @@ export class AppCloseController {
 
   /** Событие app.on('before-quit'). */
   requestBeforeQuit(event) {
-    if (this._allowQuit || this._allowClose) return false
+    if (this._allowQuit) return false
+    if (this._quitInProgress) {
+      event?.preventDefault?.()
+      return true
+    }
+    if (this._allowClose) return false
     event?.preventDefault?.()
     if (this._state === 'preparing') return true
     if (this._state === 'granted') return true
@@ -99,9 +104,15 @@ export class AppCloseController {
 
   /** Событие window-all-closed: штатное завершение после закрытых окон. */
   requestQuit() {
+    void this._finishQuit()
+  }
+
+  async _finishQuit() {
     if (this._quitInProgress) return
     this._quitInProgress = true
-    this._teardownOnce()
+    try { await this._teardownOnce() } catch (err) {
+      this._log?.error?.('app-close: teardown failed', err?.message)
+    }
     this._allowQuit = true
     this._app.quit()
   }
@@ -161,10 +172,7 @@ export class AppCloseController {
     }
 
     if (intent === 'app') {
-      this._quitInProgress = true
-      this._teardownOnce()
-      this._allowQuit = true
-      this._app.quit()
+      await this._finishQuit()
       return
     }
 
@@ -173,10 +181,7 @@ export class AppCloseController {
       await new Promise(resolve => setImmediate(resolve))
       if(!window.isDestroyed?.()&&(!this._finalCloseEvent||this._closeWasVetoed(this._finalCloseEvent)))this._rollbackGrantedClose(window)
     } else {
-      this._quitInProgress = true
-      this._teardownOnce()
-      this._allowQuit = true
-      this._app.quit()
+      await this._finishQuit()
     }
   }
 
@@ -311,6 +316,6 @@ export class AppCloseController {
   _teardownOnce() {
     if (this._teardownDone) return
     this._teardownDone = true
-    this._teardown?.()
+    return this._teardown?.()
   }
 }

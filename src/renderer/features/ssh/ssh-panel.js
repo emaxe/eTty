@@ -17,6 +17,7 @@ import { Button } from '../../components/base/button/button.js'
 import { ContextMenu } from '../../components/base/context-menu/context-menu.js'
 import { SshConnectionDialog } from './ssh-connection-dialog.js'
 import { EttyxDialog } from './ettyx-dialog.js'
+import { remoteConnectionKey } from '../../../shared/ssh-agent-connection.js'
 import { SSH_SESSION_CONFIG } from '../../../shared/ssh-session-config.js'
 import { buildSessionNameBase, pickFreeSessionName } from '../../../shared/ssh-session-name.js'
 
@@ -29,6 +30,7 @@ const SESSION_REASON_TEXT = {
   'connection-not-found': 'Подключение удалено',
   unreachable: 'Сервер недоступен',
   timeout: 'Истекло время ожидания',
+  'connection-changed': 'Параметры SSH изменились. Переподключитесь',
   error: 'Не удалось получить список',
 }
 
@@ -46,13 +48,16 @@ export class SshPanel {
    *   (config.ssh.panelMode) — сама панель настроек не знает, только сообщает наверх.
    * @param {() => void} [deps.onClose] — крестик в шапке; видимостью панели владеет вызывающий код.
    */
-  constructor({ panelEl, resizeHandleEl, eventBus, store, api, confirmDialog, initialMode, onModeChange, onClose }) {
+  constructor({ panelEl, resizeHandleEl, eventBus, store, api, confirmDialog, initialMode, onModeChange, onClose, beginRemoteRefresh = () => null, applyRemoteRefresh = () => {} }) {
     this._panelEl = panelEl
     this._resizeHandleEl = resizeHandleEl
     this._bus = eventBus
     this._store = store
     this._api = api
     this._confirmDialog = confirmDialog
+    this._beginRemoteRefresh = beginRemoteRefresh
+    this._applyRemoteRefresh = applyRemoteRefresh
+    this._forcedReloads = new Set()
     this._onModeChange = onModeChange || (() => {})
     this._onClose = onClose || (() => {})
 
@@ -362,26 +367,34 @@ export class SshPanel {
     if (this._loadingIds.has(connectionId)) {
       // Запрос в полёте мог стартовать ДО события вкладки и вернуть устаревшее состояние —
       // без очереди внеочередное обновление тихо потерялось бы до следующего полла.
-      if (queue) this._reloadQueued.add(connectionId)
+      if (queue || force) this._reloadQueued.add(connectionId)
+      if (force) this._forcedReloads.add(connectionId)
       return
     }
+    const connection = this.getConnection(connectionId)
+    if (!connection) return
+    const key = remoteConnectionKey(connection)
+    const request = force ? this._beginRemoteRefresh(connection) : null
     this._loadingIds.add(connectionId)
     const prev = this._sessionsState.get(connectionId)
     this._setSessionsState(connectionId, { status: 'loading', sessions: prev?.sessions || [] })
     try {
-      const res = await this._api.sshSessionsList(connectionId, force)
-      if (!this._expanded.has(connectionId)) return
-      if (res?.success) {
+      const res = await this._api.sshSessionsList(connectionId, force, force)
+      const current = this.getConnection(connectionId)
+      if (!this._expanded.has(connectionId) || remoteConnectionKey(current) !== key) return
+      if (res?.success && (!force || res.connectionKey === key)) {
+        if (request) this._applyRemoteRefresh(request, current, res.sessions || [])
         this._setSessionsState(connectionId, { status: 'ready', reason: null, sessions: res.sessions || [], fetchedAt: Date.now() })
       } else {
-        this._setSessionsState(connectionId, { status: 'error', reason: res?.reason || 'error' })
+        this._setSessionsState(connectionId, { status: 'error', reason: res?.reason || (res?.success ? 'connection-changed' : 'error') })
       }
     } catch (e) {
       if (this._expanded.has(connectionId)) this._setSessionsState(connectionId, { status: 'error', reason: 'error' })
     } finally {
       this._loadingIds.delete(connectionId)
+      const forceNext = this._forcedReloads.delete(connectionId)
       if (this._reloadQueued.delete(connectionId) && this._expanded.has(connectionId)) {
-        this._loadSessions(connectionId)
+        this._loadSessions(connectionId, { force: forceNext })
       }
     }
   }
@@ -812,6 +825,7 @@ export class SshPanel {
     for (const timer of this._activityTimers.values()) clearTimeout(timer)
     this._activityTimers.clear()
     this._reloadQueued.clear()
+    this._forcedReloads.clear()
     this._stopPolling()
     this._releaseAllMasters()
     this._cleanupController?.abort()

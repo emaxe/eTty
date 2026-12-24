@@ -64,6 +64,9 @@ jobs:
       - name: Native Electron smoke (macOS and Windows)
         if: runner.os != 'Linux'
         run: npm run smoke:electron
+      - name: Restore window across two Windows processes
+        if: runner.os == 'Windows'
+        run: npm run test:window-restore
       - name: Desktop Electron E2E (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a npm run test:electron

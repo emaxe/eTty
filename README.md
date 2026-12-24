@@ -28,6 +28,7 @@ Modern terminal emulator built with Electron — file tree, code editor, Git int
 - **Configurable terminal renderer** — Canvas 2D (default, stable), WebGL (GPU-accelerated) or DOM, switchable in Settings → Terminal; automatic WebGL context-loss recovery and texture-atlas repair
 - **Kitty keyboard protocol** — Shift+Enter, Ctrl+Enter, Ctrl+Shift+Enter sequences
 - **Full Unicode support** — Cyrillic, accented characters, emoji
+- **Windows terminal clipboard** — Ctrl+C / Ctrl+Shift+C copy selection in EN/RU layouts; Ctrl+C without selection is left to the shell. Ctrl+V / Ctrl+Shift+V and plain right-click without selection use text paste with xterm bracketed-paste handling. Pending reads are discarded on tab, process or focus changes; TUI mouse tracking remains untouched. Native Windows acceptance is tracked in R10.
 - **Shell directory tracking** via OSC 7 — file tree syncs automatically
 - **Command busy indicator** via OSC 133 — navigation buttons reflect shell state
 - **Per-shell command dialect** — everything eTty types into a tab (`cd`, open file, run script, launch agent with a proxy) is built for that tab's shell (POSIX / PowerShell / `cmd` / Git Bash); SSH tabs are always POSIX
@@ -79,6 +80,12 @@ Modern terminal emulator built with Electron — file tree, code editor, Git int
 Open with the terminal icon in the rail or via the command palette. Search current tabs by project, host or agent. Select a saved SSH host to discover its tmux sessions. Resume attaches only to an existing session without detaching other clients.
 
 Settings imports now show a preview first. In Settings → Backup, undo restores the last pre-import snapshot on restart, including SSH profiles and imported keys if the import touched them.
+
+#### AI agent center (desktop)
+
+My Sessions includes Agents, Attention, Working, Ready and Other filters, memory-only observation history and an AI badge for a detected foreground process. Selecting an agent does not establish that it is running. Each observation reports its source, age and confidence. Phase detection requires a verified signal: two isolated, unauthenticated launches each of Claude Code 2.1.351 and Codex 0.180.0 identified the process but did not establish title-based task phases. Busy, waiting, error and limit states are therefore not guessed. Use the command palette (Cmd/Ctrl+K) to find the next confirmed waiting agent without launching a CLI or reconnecting automatically. OS notifications are not enabled.
+
+Local observation is restricted to eTty-owned PTYs. Windows and direct SSH may lack reliable foreground identity. Explicitly fetch a selected SSH host's tmux sessions to observe active pane metadata; existing attached tabs use the established resync path. UI refresh does not open network connections. Remote observations expire after 30 seconds and local observations after 120 seconds. No terminal screen, input, scrollback or saved title history is analyzed. Git summary belongs to the verified active working tree, not an agent's changes. The last 100 observations are held only in memory for this app run. No changes to CLI or server configuration are required.
 
 ### Command History
 
@@ -423,3 +430,9 @@ All user data is stored in `~/.config/eTty/` (Electron `userData`):
 ## License
 
 Private
+
+### Desktop performance diagnostics (local only)
+
+Build with Node 22.22.2 and run `npm run build`, then `npm run perf:desktop -- --quick` (default) or `--full`. Use `--scenario=startup,idle,terminal,lifecycle,diagnostics,trackpad` to select scenarios. The full macOS series is sequential and can take roughly 12–15 minutes; Trackpad alone runs 30 independent processes. Runs create separate temporary profiles and synthetic local fixtures without SSH or Keychain; the result JSON path is printed. The performance harness supports the POSIX shell path and explicitly skips unvalidated Windows scenarios; Trackpad is macOS only. Generate tables with `node scripts/perf-report.mjs <before.json> [after.json]`. No automatic telemetry or speed gates; run only when ready for foreground Electron windows.
+
+T3 is renderer/tab readiness; T4 is a unique confirmed PTY response parsed by xterm. Latency is from synthetic xterm input, not physical key-to-photon time. CPU is Electron per-process percentage; working set is MiB (shared pages may overlap), main RSS and JS heap separate. PTY queue lengths are UTF-16 code units. The renderer diagnostic throughput is Ki UTF-16 code units/s, not UTF-8 bytes. Missing values are not zero. Exit after a successful phase can still fail, and callback count 0 does not prove Trackpad input works.

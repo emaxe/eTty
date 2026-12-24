@@ -1,5 +1,6 @@
 import log from 'electron-log'
 import { SshConnectionMaster } from './ssh-connection-master.js'
+import { remoteConnectionKey } from '../../shared/ssh-agent-connection.js'
 import { findSshBinary } from '../ssh-command.js'
 
 /**
@@ -16,6 +17,7 @@ export class SshConnectionMasterRegistry {
     this._shellPathResolver = shellPathResolver
     /** @type {Map<string, SshConnectionMaster>} */
     this._masters = new Map()
+    this._shuttingDown = false
   }
 
   /**
@@ -25,11 +27,13 @@ export class SshConnectionMasterRegistry {
    * @returns {Promise<{ ok: true }|{ ok: false, reason: string }>}
    */
   async acquire(connectionId, connection) {
+    if (this._shuttingDown) return { ok: false, reason: 'shutdown-in-progress' }
     const borrowed = this._sshSessionRegistry.findLiveChannelFor(connectionId)
     if (borrowed) return { ok: true }
 
     const master = this._ensureMaster(connectionId, connection)
     const result = await master.ensure()
+    if (this._shuttingDown) return { ok: false, reason: 'shutdown-in-progress' }
     if (result.ok) master.acquire()
     return result
   }
@@ -49,17 +53,26 @@ export class SshConnectionMasterRegistry {
    * в панели должно суметь повторить попытку сразу, не дожидаясь `MASTER_FAILURE_COOLDOWN_MS`.
    * @returns {Promise<{ code: number|null, signal: string|null, stdout: Buffer, stderr: Buffer, timedOut: boolean }|{ error: string }>}
    */
-  async exec(connectionId, connection, script, args = [], { force, ...opts } = {}) {
+  async exec(connectionId, connection, script, args = [], { force, strictAgentRoute = false, ...opts } = {}) {
+    if (this._shuttingDown) return { error: 'shutdown-in-progress' }
+    const key = strictAgentRoute ? remoteConnectionKey(connection) : null
     const borrowed = this._sshSessionRegistry.findLiveChannelFor(connectionId)
     if (borrowed) {
+      if (strictAgentRoute && this._sshSessionRegistry.findLiveSessionFor(connectionId)?.agentConnectionKey !== key) {
+        return { error: 'connection-changed' }
+      }
       const result = await borrowed.exec(script, args, opts)
+      if (this._shuttingDown) return { error: 'shutdown-in-progress' }
       // Одолженный канал развалился (мастер вкладки умер между findLiveChannelFor и exec —
       // маловероятно, но возможно) — фолбэк на собственный мастер панели, не отказ целиком.
       if (result.code !== 255) return result
     }
 
+    const existing = this._masters.get(connectionId)
+    if (strictAgentRoute && existing && existing.agentConnectionKey !== key) return { error: 'connection-changed' }
     const master = this._ensureMaster(connectionId, connection)
     const ready = await master.ensure({ force })
+    if (this._shuttingDown) return { error: 'shutdown-in-progress' }
     if (!ready.ok) return { error: ready.reason }
     return master.exec(script, args, opts)
   }
@@ -76,6 +89,7 @@ export class SshConnectionMasterRegistry {
         extraArgs: connection.extraArgs,
         secret: connection.secret
       })
+      master.agentConnectionKey = remoteConnectionKey(connection)
       this._masters.set(connectionId, master)
     }
     return master
@@ -88,6 +102,8 @@ export class SshConnectionMasterRegistry {
 
   /** Гасит все панельные мастера — вызывается из `AppService.beforeQuit()`/`quit()`. */
   disposeAll() {
+    // Only application teardown calls this; no late IPC fallback may recreate a master.
+    this._shuttingDown = true
     for (const master of this._masters.values()) {
       try {
         master.dispose()

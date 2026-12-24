@@ -23,7 +23,9 @@ export function registerWindowHandlers(ipcMain) {
 
   ipcMain.on(IPC_CHANNELS.WINDOW_MAXIMIZE, (event) => {
     const win = BrowserWindow.fromWebContents(event.sender)
-    win.maximize()
+    // The custom Windows titlebar uses the same action for Maximize and Restore.
+    if (process.platform === 'win32' && win.isMaximized()) win.unmaximize()
+    else win.maximize()
   })
 
   ipcMain.on(IPC_CHANNELS.WINDOW_CLOSE, (event) => {

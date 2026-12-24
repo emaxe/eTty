@@ -13,7 +13,9 @@
     "build:native": "node scripts/build-native.mjs",
     "smoke:electron": "node scripts/smoke-electron.mjs",
     "test": "node scripts/test-desktop.mjs",
-    "test:electron": "node scripts/test-electron.mjs"
+    "test:electron": "node scripts/test-electron.mjs",
+    "test:window-restore": "node scripts/test-window-restore.mjs",
+    "perf:desktop": "node scripts/perf-desktop.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.1",

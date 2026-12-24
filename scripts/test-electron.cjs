@@ -1,15 +1,17 @@
-const { app, dialog, safeStorage } = require('electron')
+const { app, dialog, safeStorage, ipcMain } = require('electron')
 const { randomBytes,createCipheriv,createDecipheriv } = require('node:crypto')
 const assert = require('node:assert/strict')
-const { mkdirSync, readFileSync, writeFileSync, utimesSync, statSync,existsSync } = require('node:fs')
+const { mkdirSync, readFileSync, writeFileSync, utimesSync, statSync, existsSync, rmSync } = require('node:fs')
+const { ST, BEL, report: oscReport, REPORT_FIXTURE_C } = require('./fixtures/osc7501.cjs')
 const { join } = require('node:path')
+const { execFileSync } = require('node:child_process')
 const { setTimeout: pause } = require('node:timers/promises')
 
 const root = process.env.ETTY_E2E_ROOT
 const profile = process.env.ETTY_E2E_PROFILE
 const home = process.env.HOME
 const phase = process.env.ETTY_E2E_PHASE
-if (!root || !profile || !home || !['edit-and-close', 'restore','draft-capture','draft-recover','draft-recover-save','draft-verify','draft-security','draft-warning','draft-discard'].includes(phase)) {
+if (!root || !profile || !home || !['edit-and-close', 'restore','draft-capture','draft-recover','draft-recover-save','draft-verify','draft-security','draft-warning','draft-discard','agent-center','osc7501'].includes(phase)) {
   throw new Error('Use npm run test:electron')
 }
 mkdirSync(join(profile, 'logs'), { recursive: true })
@@ -43,6 +45,73 @@ if(phase.startsWith('draft-')){
       writeFileSync(join(records, id + '.draft'), ciphertext, { mode: 0o600 })
     }
     writeFileSync(join(profile,'eTty','drafts','preferences.json'),JSON.stringify({formatVersion:1,local:false,ssh:false}),{mode:0o600})
+  }
+}
+
+// R03 SSH UI fixture: substitute only transport IPC on a disposable profile.
+// All ordinary local PTY tests remain real. No SSH command or agent is launched.
+const remoteFixture = {
+  id: 'r03-test-host', label: 'R03 test server', host: 'fixture.invalid',
+  user: 'qa', port: 22, tmuxSocket: 'fixture', persistence: 'tmux'
+}
+const remoteFixtureKey = JSON.stringify([remoteFixture.id, remoteFixture.host, 22, remoteFixture.user, remoteFixture.tmuxSocket, ''])
+const remoteFixturePid = 2147480000
+let remoteFixtureCommand = 'codex'
+let remoteFixtureOrder = 0
+if (phase === 'agent-center') {
+  const originalHandle = ipcMain.handle.bind(ipcMain)
+  ipcMain.handle = (channel, handler) => {
+    if (channel === 'ssh:list') return originalHandle(channel, async () => [remoteFixture])
+    if (channel === 'ssh:sessions-list') return originalHandle(channel, async (_, id, force, metadata) => {
+      assert.equal(id, remoteFixture.id)
+      const observedAt = Date.now()
+      return { success: true, connectionKey: remoteFixtureKey, sessions: [{
+        name: 'r03-desk', currentCommand: remoteFixtureCommand, attached: 1, createdAt: 1000, observedAt,
+        agentMetadata: metadata ? { name: 'r03-desk', command: remoteFixtureCommand, createdAt: 1000, observedAt,
+          sessionId: '$1', windowId: '@1', paneId: '%1', order: ++remoteFixtureOrder } : null
+      }] }
+    })
+    if (channel === 'pty:create') return originalHandle(channel, (event, options) => {
+      if (!options.ssh) return handler(event, options)
+      assert.equal(options.ssh.connectionId, remoteFixture.id)
+      return { pid: remoteFixturePid, persistence: 'tmux', agentConnectionKey: remoteFixtureKey, agentOwnerOrder: 1 }
+    })
+    if (channel === 'ssh:session-resync') return originalHandle(channel, async () => ({ success: false }))
+    return originalHandle(channel, handler)
+  }
+}
+
+// R03.6 transport fixtures: direct SSH off and managed tmux on disposable profiles.
+const offFixture = {
+  id: 'r03-off-host', label: 'R03 direct SSH off', host: 'off.invalid',
+  user: 'qa', port: 22, tmuxSocket: 'fixture', persistence: 'off', injectShellIntegration: false
+}
+const offFixtureKey = JSON.stringify([offFixture.id, offFixture.host, 22, offFixture.user, offFixture.tmuxSocket, ''])
+const offFixturePid = 2147480001
+if (phase === 'osc7501') {
+  const originalHandle = ipcMain.handle.bind(ipcMain)
+  ipcMain.handle = (channel, handler) => {
+    if (channel === 'ssh:list') return originalHandle(channel, async () => [remoteFixture, offFixture])
+    if (channel === 'ssh:sessions-list') return originalHandle(channel, async (_, id, force, metadata) => {
+      if (id === offFixture.id) return { success: true, connectionKey: offFixtureKey, sessions: [] }
+      assert.equal(id, remoteFixture.id)
+      const observedAt = Date.now()
+      return { success: true, connectionKey: remoteFixtureKey, sessions: [{
+        name: 'r03-desk', currentCommand: remoteFixtureCommand, attached: 1, createdAt: 1000, observedAt,
+        agentMetadata: metadata ? { name: 'r03-desk', command: remoteFixtureCommand, createdAt: 1000, observedAt,
+          sessionId: '$1', windowId: '@1', paneId: '%1', order: ++remoteFixtureOrder } : null
+      }] }
+    })
+    if (channel === 'pty:create') return originalHandle(channel, (event, options) => {
+      if (!options.ssh) return handler(event, options)
+      if (options.ssh.connectionId === offFixture.id) {
+        return { pid: offFixturePid, persistence: 'off', agentConnectionKey: offFixtureKey, agentOwnerOrder: 7 }
+      }
+      assert.equal(options.ssh.connectionId, remoteFixture.id)
+      return { pid: remoteFixturePid, persistence: 'tmux', agentConnectionKey: remoteFixtureKey, agentOwnerOrder: 1 }
+    })
+    if (channel === 'ssh:session-resync') return originalHandle(channel, async () => ({ success: false }))
+    return originalHandle(channel, handler)
   }
 }
 
@@ -219,6 +288,228 @@ app.once('browser-window-created', (_, win) => {
         assert.equal(disk('first'), 'first edited after cancel')
         console.log('[eTty E2E] graceful close and save OK')
         clearTimeout(guard)
+      } else if (phase === 'agent-center') {
+        // Synthetic traffic only. GUI assertions are restricted to sessions UI,
+        // tabs and counts. The title marker must never appear in the agent history.
+        await click('#tab-add')
+        await until('document.querySelectorAll(' + literal(tabs) + ').length === 2', 'two terminal tabs')
+        const marker = 'R03_SYNTHETIC_TITLE'
+        const textMarker = 'R03_SYNTHETIC_OUTPUT'
+        if (process.platform !== 'win32') {
+          const fixture=join(home,'codex')
+          // Compile a harmless test executable; copying signed /bin/sleep is killed on macOS.
+          execFileSync('cc',['-x','c','-','-o',fixture],{input:'#include <unistd.h>\nint main(void){sleep(10);return 0;}\n'})
+          const quoted="'"+fixture.replace(/'/g,"'\\''")+"'"
+          const command = "printf '\\033]2;" + marker + "'; sleep 0.1; printf '\\007'; "+quoted+"\r"
+          await evaluate("window.electronAPI.ptyWrite(window.__tabBar.tabs[0].pid," + literal(command) + ")")
+          const fixture2=join(home,'claude')
+          execFileSync('cc',['-x','c','-','-o',fixture2],{input:'#include <unistd.h>\nint main(void){sleep(10);return 0;}\n'})
+          const quote2="'"+fixture2.replace(/'/g,"'\\''")+"'"
+          await evaluate("window.electronAPI.ptyWrite(window.__tabBar.tabs[1].pid," + literal("printf '%s\\n' '"+textMarker+" Codex Claude permission'; "+quote2+"\r") + ")")
+        }
+        await click('#btn-rail-sessions')
+        await until('document.querySelectorAll(".sessions-dialog .session-row").length === 2', 'both sessions listed')
+        assert.equal(await evaluate('document.querySelector(".sessions-dialog").textContent.includes('+literal(textMarker)+')'),false)
+        assert.equal(await evaluate('document.querySelector(".sessions-dialog").textContent.includes('+literal(marker)+')'),false)
+        if (process.platform !== 'win32') {
+          await pause(1500)
+          const processNames = await evaluate('window.electronAPI.ptyAgentProcesses(window.__tabBar.tabs.map(({pid,tabId})=>({pid,tabId}))).then(r=>r.map(x=>x.command))')
+          console.log('[eTty E2E] synthetic foreground metadata:', JSON.stringify(processNames))
+          await until('document.querySelector(".sessions-dialog").textContent.includes("Агент: Codex")','foreground identity via real PTY',6000)
+          await until('document.querySelector(".sessions-dialog").textContent.includes("Агент: Claude Code")','second independent foreground identity',6000)
+          assert.equal(await evaluate('document.querySelectorAll(".tab-agent-observation").length'),2)
+          assert.equal(await evaluate('document.querySelector(".sessions-dialog").textContent.includes("Статус неизвестен")'),true)
+        }
+        await button('.sessions-filters','Внимание 0')
+        await until('document.querySelectorAll(".sessions-dialog .session-row").length === 0','no false attention')
+        await button('.sessions-filters','Все 2')
+        await until('document.querySelectorAll(".sessions-dialog .session-row").length === 2','all restored')
+        // Resize the synthetic window only, inspect geometry of the dialog, not terminal contents.
+        const originalBounds=win.getBounds()
+        win.setSize(760,600)
+        await pause(150)
+        assert.equal(await evaluate('(()=>{const d=document.querySelector(".sessions-dialog");return d.scrollWidth<=d.clientWidth+2})()'),true)
+        win.setBounds(originalBounds)
+        await evaluate('document.querySelector(".sessions-search").focus()')
+        await pause(2200)
+        assert.equal(await evaluate('document.activeElement.classList.contains("sessions-search")'),true)
+        const firstTabId=await evaluate('window.__tabBar.tabs[0].tabId')
+        await evaluate('Array.from(document.querySelectorAll(".sessions-dialog .session-row button")).find(b=>b.dataset.sessionId==="tab:"+'.concat(literal(firstTabId),').click()'))
+        await until('window.__tabBar.getActive()?.tabId === '+literal(firstTabId),'resume existing tab')
+        assert.equal(await evaluate('window.__tabBar.tabs.length'),2)
+        if (process.platform !== 'win32') {
+          await pause(10000) // synthetic processes naturally exit, not a real agent
+          await click('#btn-rail-sessions')
+          await until('!document.querySelector(".sessions-dialog .sessions-list").textContent.includes("Агент: Codex")&&!document.querySelector(".sessions-dialog .sessions-list").textContent.includes("Агент: Claude Code")','identity removed after fixture exits',6000)
+          await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))')
+        }
+        // Open a discovered fake remote session through the real dialog and
+        // verify the real renderer badge, row and history after refresh.
+        const openRemote = async () => {
+          await click('#btn-rail-sessions')
+          await until('!!document.querySelector(".sessions-tools select option[value=r03-test-host]")', 'synthetic SSH host')
+          await evaluate('document.querySelector(".sessions-tools select").value="r03-test-host"')
+          await button('.sessions-tools', 'Найти сессии tmux')
+          await until('document.querySelector(".sessions-hint").textContent.includes("обновлён")','remote metadata fetched')
+        }
+        await openRemote()
+        const remoteRow = 'Array.from(document.querySelectorAll(".sessions-dialog .session-row")).find(r=>r.textContent.includes("r03-desk"))'
+        await until('!!('+remoteRow+')','discovered remote row')
+        await evaluate('('+remoteRow+').querySelector("button").click()')
+        await until('window.__tabBar.tabs.some(t=>t.pid==='+remoteFixturePid+')','synthetic remote tab connected')
+        await openRemote()
+        const badge = 'window.__tabBar.tabs.find(t=>t.pid==='+remoteFixturePid+')?.element.querySelector(".tab-agent-observation")'
+        await until(badge+'?.title.startsWith("codex")','remote Codex badge')
+        remoteFixtureCommand = 'claude'
+        await button('.sessions-tools', 'Найти сессии tmux')
+        await until(badge+'?.title.startsWith("claude")','remote Claude badge')
+        await until('('+remoteRow+')?.textContent.includes("Агент: Claude Code")','remote row updated to Claude')
+        remoteFixtureCommand = 'bash'
+        await button('.sessions-tools', 'Найти сессии tmux')
+        await until('!('+badge+') && ('+remoteRow+')?.textContent.includes("Агент не определён")','shell clears badge and row')
+        assert.match(await evaluate('document.querySelector(".sessions-history-list").textContent'), /claude.*Неактивен/)
+        await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))')
+        const closed=new Promise(resolve=>win.once('closed',resolve))
+        win.close()
+        await closed
+        clearTimeout(guard)
+        console.log('[eTty E2E] remote refresh row/badge/history Codex → Claude → Bash OK')
+        console.log('[eTty E2E] R03: two sessions, synthetic background title/output, filters, focus, existing-tab navigation')
+      } else if (phase === 'osc7501') {
+        if (process.platform === 'win32') throw new Error('R03.6 synthetic PTY scenario requires POSIX')
+        const sendPty = (pid, data) => wc.send('pty:data', { pid, data })
+        const rowExpr = id => 'Array.from(document.querySelectorAll(".sessions-dialog .session-row")).find(r=>r.querySelector("button")?.dataset.sessionId==="tab:"+' + literal(id) + ')'
+        const rowText = id => '(' + rowExpr(id) + '?.textContent||"")'
+        const ctlA = join(home, 'osc-a.ctl')
+        const ctlB = join(home, 'osc-b.ctl')
+        writeFileSync(ctlA, '')
+        writeFileSync(ctlB, '')
+        const codexPath = join(home, 'codex')
+        const claudePath = join(home, 'claude')
+        execFileSync('cc', ['-x', 'c', '-', '-o', codexPath], { input: REPORT_FIXTURE_C })
+        execFileSync('cc', ['-x', 'c', '-', '-o', claudePath], { input: REPORT_FIXTURE_C })
+        const quote = p => "'" + p.replace(/'/g, "'\\''") + "'"
+        await click('#tab-add')
+        await until('document.querySelectorAll(' + literal(tabs) + ').length === 2', 'two terminal tabs')
+        const tabInfo = await evaluate('window.__tabBar.tabs.map(t=>({tabId:t.tabId,pid:t.pid}))')
+        const [tabA, tabB] = tabInfo.map(t => t.tabId)
+        const [pidA, pidB] = tabInfo.map(t => t.pid)
+        await evaluate('window.electronAPI.ptyWrite(' + literal(pidA) + ',' + literal(quote(codexPath) + ' ' + quote(ctlA) + ' codex\r') + ')')
+        await evaluate('window.electronAPI.ptyWrite(' + literal(pidB) + ',' + literal(quote(claudePath) + ' ' + quote(ctlB) + ' claude\r') + ')')
+        await click('#btn-rail-sessions')
+        await until('document.querySelectorAll(".sessions-dialog .session-row").length === 2', 'both synthetic sessions listed')
+        await until(rowText(tabA) + '.includes("Агент: Codex")', 'A foreground Codex identity', 8000)
+        await until(rowText(tabB) + '.includes("Агент: Claude Code")', 'B foreground Claude identity', 8000)
+        // A is background: report working, then blocked/question; B foreign app must be rejected.
+        writeFileSync(ctlA, 'w')
+        await until(rowText(tabA) + '.includes("Работает") && ' + rowText(tabA) + '.includes("OSC 7501")', 'A working via OSC 7501', 5000)
+        writeFileSync(ctlB, 'f')
+        await pause(450)
+        assert.equal(await evaluate(rowText(tabB) + '.includes("Агент: Claude Code")'), true)
+        assert.equal(await evaluate(rowText(tabB) + '.includes("Ожидает ответа") || ' + rowText(tabB) + '.includes("OSC 7501")'), false)
+        writeFileSync(ctlB, 'w')
+        await until(rowText(tabB) + '.includes("Работает") && ' + rowText(tabB) + '.includes("OSC 7501")', 'B working own app', 5000)
+        writeFileSync(ctlA, 'b')
+        await until(rowText(tabA) + '.includes("Ожидает ответа") && ' + rowText(tabA) + '.includes("OSC 7501")', 'A blocked question', 5000)
+        await until('Array.from(document.querySelectorAll(".sessions-filters button")).some(b=>b.textContent.trim()==="Внимание 1")', 'only A waits')
+        await button('.sessions-filters', 'Внимание 1')
+        await until('document.querySelectorAll(".sessions-dialog .session-row").length===1 && ' + rowText(tabA) + '.includes("Ожидает ответа")', 'attention filter shows A only')
+        await button('.sessions-filters', 'Все 2')
+        const historyCount = await evaluate('document.querySelectorAll(".session-history-item").length')
+        await pause(2400)
+        assert.equal(await evaluate('document.querySelectorAll(".session-history-item").length'), historyCount, 'redraw does not duplicate history')
+        await evaluate('(' + rowExpr(tabA) + ').querySelector("button").click()')
+        await until('window.__tabBar.getActive()?.tabId === ' + literal(tabA), 'switch to A existing tab')
+        assert.equal(await evaluate('window.__tabBar.tabs.length'), 2)
+        await click('#btn-rail-sessions')
+        await until(rowText(tabA) + '.includes("Ожидает ответа")', 'A still waiting after switch')
+        writeFileSync(ctlA, 'd')
+        await until(rowText(tabA) + '.includes("Результат готов")', 'A done', 5000)
+        await until('Array.from(document.querySelectorAll(".sessions-filters button")).some(b=>b.textContent.trim()==="Внимание 0")', 'attention counter cleared')
+        await until('Array.from(document.querySelectorAll(".sessions-filters button")).some(b=>b.textContent.trim()==="Готовы 1")', 'done in finished group')
+        writeFileSync(ctlA, 'c')
+        await until(rowText(tabA) + '.includes("Статус неизвестен") && !' + rowText(tabA) + '.includes("OSC 7501")', 'A clear')
+        writeFileSync(ctlA, 'e')
+        await until(rowText(tabA) + '.includes("Агент не определён")', 'A exited identity removed', 6000)
+        assert.equal(await evaluate(rowText(tabB) + '.includes("Агент: Claude Code") && ' + rowText(tabB) + '.includes("Работает")'), true)
+        assert.equal(await evaluate('window.__tabBar.tabs.length'), 2)
+        const historyText = await evaluate('document.querySelector(".sessions-history-list").textContent')
+        assert.match(historyText, /Работает/)
+        assert.match(historyText, /Ожидает ответа/)
+        assert.match(historyText, /Результат готов/)
+        assert.match(historyText, /OSC 7501/)
+        writeFileSync(ctlB, 'e')
+        await until(rowText(tabB) + '.includes("Агент не определён")', 'B exited', 6000)
+        await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))')
+        // Raw-mode handshake fixture in its own real PTY: reply constant before DA1 and no echo reply.
+        const resultFile = join(home, 'osc7501-result.txt')
+        if (existsSync(resultFile)) rmSync(resultFile)
+        await click('#tab-add')
+        await until('document.querySelectorAll(' + literal(tabs) + ').length === 3', 'third tab for handshake')
+        const handPid = await evaluate('window.__tabBar.getActive().pid')
+        const nodeBin = process.env.ETTY_E2E_NODE || 'node'
+        const handshakeScript = join(root, 'scripts', 'fixtures', 'osc7501.cjs')
+        await evaluate('window.electronAPI.ptyWrite(' + literal(handPid) + ',' + literal(quote(nodeBin) + ' ' + quote(handshakeScript) + ' --result ' + quote(resultFile) + ' --echo\r') + ')')
+        {
+          const deadline = Date.now() + 8000
+          while (Date.now() < deadline && !existsSync(resultFile)) await pause(50)
+          assert.equal(existsSync(resultFile), true, 'handshake result file')
+          assert.equal(readFileSync(resultFile, 'utf8'), '0', 'reply matched before DA1 and echo produced no second reply')
+        }
+        // Direct SSH off fixture: self-report label, no waiting queue, removal on disconnect.
+        await evaluate('window.__eventBus.emit("ssh.connect",{connectionId:"r03-off-host",persistence:"off"})')
+        await until('window.__tabBar.tabs.some(t=>t.pid===' + offFixturePid + ')', 'direct SSH off tab connected')
+        await pause(80)
+        sendPty(offFixturePid, oscReport('state=blocked:kind=question:app=codex', BEL))
+        await click('#btn-rail-sessions')
+        const offTabId = await evaluate('window.__tabBar.tabs.find(t=>t.pid===' + offFixturePid + ').tabId')
+        await until(rowText(offTabId) + '.includes("Агент: Codex") && ' + rowText(offTabId) + '.includes("Ожидает ответа") && ' + rowText(offTabId) + '.includes("OSC 7501") && ' + rowText(offTabId) + '.includes("со слов CLI")', 'direct SSH self-report row', 6000)
+        await until('Array.from(document.querySelectorAll(".sessions-filters button")).some(b=>b.textContent.trim()==="Внимание 0")', 'direct SSH self-report not queued')
+        const offBadge = 'window.__tabBar.tabs.find(t=>t.pid===' + offFixturePid + ')?.element.querySelector(".tab-agent-observation")'
+        await until(offBadge + '?.title.includes("со слов CLI")', 'direct SSH badge marker')
+        wc.send('pty:exit', { pid: offFixturePid, exitCode: 1, signal: 0 })
+        await until('window.__tabBar.tabs.find(t=>t.tabId===' + literal(offTabId) + ')?.pid == null', 'direct SSH off detached')
+        await until('!(' + rowText(offTabId) + '.includes("Ожидает ответа")) && !' + rowText(offTabId) + '.includes("OSC 7501")', 'direct SSH state removed on disconnect')
+        await until('!(' + offBadge + ')', 'direct SSH badge removed')
+        sendPty(offFixturePid, oscReport('state=blocked:kind=question:app=codex', BEL))
+        await pause(250)
+        assert.equal(await evaluate(rowText(offTabId) + '.includes("Ожидает ответа") || ' + rowText(offTabId) + '.includes("OSC 7501")'), false)
+        assert.equal(await evaluate('!!(' + offBadge + ')'), false)
+        await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))')
+        // Managed tmux fixture: fake OSC 7501 report is ignored; refresh Bash keeps old path.
+        const openRemote = async () => {
+          await click('#btn-rail-sessions')
+          await until('!!document.querySelector(".sessions-tools select option[value=r03-test-host]")', 'synthetic SSH host')
+          await evaluate('document.querySelector(".sessions-tools select").value="r03-test-host"')
+          await button('.sessions-tools', 'Найти сессии tmux')
+          await until('document.querySelector(".sessions-hint").textContent.includes("обновлён")', 'remote metadata fetched')
+        }
+        remoteFixtureCommand = 'codex'
+        await openRemote()
+        const tmuxRow = 'Array.from(document.querySelectorAll(".sessions-dialog .session-row")).find(r=>r.textContent.includes("r03-desk"))'
+        await until('!!(' + tmuxRow + ')', 'discovered tmux row')
+        await evaluate('(' + tmuxRow + ').querySelector("button").click()')
+        await until('window.__tabBar.tabs.some(t=>t.pid===' + remoteFixturePid + ')', 'synthetic tmux tab connected')
+        await openRemote()
+        const tmuxBadge = 'window.__tabBar.tabs.find(t=>t.pid===' + remoteFixturePid + ')?.element.querySelector(".tab-agent-observation")'
+        await until(tmuxBadge + '?.title.startsWith("codex")', 'tmux Codex badge')
+        const tmuxHistory = await evaluate('document.querySelectorAll(".session-history-item").length')
+        sendPty(remoteFixturePid, oscReport('state=blocked:kind=question:app=codex', BEL))
+        await pause(400)
+        assert.equal(await evaluate('document.querySelectorAll(".session-history-item").length'), tmuxHistory)
+        assert.equal(await evaluate('(' + tmuxRow + ').textContent.includes("Ожидает ответа") || (' + tmuxRow + ').textContent.includes("OSC 7501")'), false)
+        assert.equal(await evaluate('!!(' + tmuxBadge + ') && ' + tmuxBadge + '.title.includes("OSC 7501")'), false)
+        remoteFixtureCommand = 'bash'
+        await button('.sessions-tools', 'Найти сессии tmux')
+        await until('!(' + tmuxBadge + ') && (' + tmuxRow + ')?.textContent.includes("Агент не определён")', 'tmux refresh Bash clears badge and row')
+        const topHistory = await evaluate('document.querySelector(".session-history-item")?.textContent || ""')
+        assert.match(topHistory, /Неактивен/)
+        assert.equal(topHistory.includes('OSC 7501'), false)
+        const closed = new Promise(resolve => win.once('closed', resolve))
+        win.close()
+        await closed
+        clearTimeout(guard)
+        console.log('[eTty E2E] R03.6: OSC 7501 handshake, A/B phases, attention, history, SSH off label, tmux isolation OK')
       } else if(phase.startsWith('draft-')){
         const dialogSelector='.modal-overlay:not(.hidden) .modal'
         if(phase==='draft-capture'){

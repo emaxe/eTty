@@ -104,13 +104,16 @@ export class SshConnectionMaster {
     if (extra) args.push(...extra.split(/\s+/).filter(Boolean))
 
     const channel = new SshStdioChannel({ sshFile: this._sshFile, args, env, target: this._target })
+    // Own the connecting channel immediately, not only once readiness resolves.
+    this._channel = channel
     const ready = await channel.waitReady({ maxWaitMs: SSH_SESSION_CONFIG.MASTER_CONNECT_TIMEOUT_MS })
+    if (this._channel !== channel) return { ok: false, reason: 'disposed' }
     if (!ready) {
       const reason = channel.failureReason || 'timeout'
+      this._channel = null
       channel.dispose()
       return this._fail(reason)
     }
-    this._channel = channel
     this._state = 'ready'
     return { ok: true }
   }
@@ -179,21 +182,23 @@ export class SshConnectionMaster {
       controlDir: socket.dir
     })
 
+    this._channel = channel
     const ready = await channel.waitReady({
       maxWaitMs: SSH_SESSION_CONFIG.MASTER_CONNECT_TIMEOUT_MS,
-      isCancelled: () => masterFailed
+      isCancelled: () => masterFailed || this._channel !== channel
     })
+    if (this._channel !== channel) return { ok: false, reason: 'disposed' }
 
     if (!ready) {
       const stderr = Buffer.concat(stderrChunks).toString('utf-8')
       const reason = classifyMasterFailure(stderr, masterFailed)
       try { child.kill() } catch (e) { /* уже мог завершиться (в т.ч. штатно, ControlPersist) */ }
+      this._channel = null
       channel.dispose()
       this._cleanupAskpass()
       return this._fail(reason)
     }
 
-    this._channel = channel
     this._state = 'ready'
     return { ok: true }
   }
@@ -222,7 +227,7 @@ export class SshConnectionMaster {
    * @returns {Promise<{ code: number|null, signal: string|null, stdout: Buffer, stderr: Buffer, timedOut: boolean }>}
    */
   exec(script, args = [], opts = {}) {
-    if (!this._channel) return Promise.resolve({ code: null, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), timedOut: false, error: 'not-ready' })
+    if (this._state !== 'ready' || !this._channel) return Promise.resolve({ code: null, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), timedOut: false, error: 'not-ready' })
     return this._channel.exec(script, args, opts)
   }
 

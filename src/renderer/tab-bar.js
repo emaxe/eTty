@@ -4,6 +4,7 @@
  * Сохраняет per-tab состояние дерева файлов (expandedDirs, scrollTop) при переключении.
  * Поддерживает drag-and-drop переупорядочивание и disabled-режим (блокировка переключения).
  */
+import { flushScheduledOutput } from './core/background-output.js'
 import { ContextMenu } from './components/base/context-menu/context-menu.js'
 import { DraggableTabs } from './components/base/tabs/draggable-tabs.js'
 import { APP_CONFIG } from './core/config/app-config.js'
@@ -173,6 +174,9 @@ export class TabBar {
     tab.element.classList.add('active')
     tab._isActive = true
 
+    // A frame scheduled before this tab went into the background must
+    // precede the later queued output, even when the RAF has not fired yet.
+    flushScheduledOutput(tab)
     // Flush buffered PTY data for the now-active tab
     if (tab._pendingData.length > 0) {
       const data = tab._pendingData.join('')

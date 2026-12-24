@@ -1,9 +1,11 @@
 import { BrowserWindow, dialog } from 'electron'
 import { readFile, writeFile } from 'fs/promises'
 import log from 'electron-log'
+import { remoteConnectionKey } from '../../shared/ssh-agent-connection.js'
 import { IPC_CHANNELS } from '../../shared/ipc-channels.js'
 import { SSH_SESSION_CONFIG } from '../../shared/ssh-session-config.js'
 import { TMUX_LIST_SESSIONS_SCRIPT, TMUX_KILL_SESSION_SCRIPT, TMUX_RENAME_SESSION_SCRIPT } from '../ssh/remote-scripts.js'
+import { TMUX_AGENT_LIST_SCRIPT, parseAgentList, hasAgentListBase, beginTmuxObservation } from '../ssh/tmux-agent-metadata.js'
 import { parseTmuxSessions } from '../ssh/remote-parse.js'
 import { establishSshFs, resyncTmuxSessionState } from './pty-handlers.js'
 
@@ -144,19 +146,28 @@ export function registerSshHandlers(ipcMain, { sshStore, sshSessionRegistry, ssh
     untrackReleased(event.sender, connectionId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.SSH_SESSIONS_LIST, async (_, connectionId, force = false) => {
+  ipcMain.handle(IPC_CHANNELS.SSH_SESSIONS_LIST, async (_, connectionId, force = false, agentMetadata = false) => {
+    const observation = agentMetadata === true ? beginTmuxObservation() : null
     const connection = await sshStore.getConnectionForLaunch(connectionId)
     if (!connection) return { success: false, reason: 'connection-not-found' }
+    const connectionKey = agentMetadata === true ? remoteConnectionKey(connection) : undefined
+    const parseList = (stdout, baseOnly = false) => parseAgentList(stdout, observation.observedAt, baseOnly).map(row => ({
+      ...row, agentMetadata: row.agentMetadata ? { ...row.agentMetadata, order: observation.order } : null
+    }))
     const result = await sshConnectionMasters.exec(
-      connectionId, connection, TMUX_LIST_SESSIONS_SCRIPT,
+      connectionId, connection, agentMetadata === true ? TMUX_AGENT_LIST_SCRIPT : TMUX_LIST_SESSIONS_SCRIPT,
       [connection.tmuxSocket ?? SSH_SESSION_CONFIG.DEFAULT_SOCKET],
-      { timeoutMs: SSH_SESSION_CONFIG.SESSIONS_OP_TIMEOUT_MS, force }
+      { timeoutMs: SSH_SESSION_CONFIG.SESSIONS_OP_TIMEOUT_MS, force, strictAgentRoute: agentMetadata === true }
     )
+    if (agentMetadata === true && result.timedOut && hasAgentListBase(result.stdout)) {
+      return {success:true,connectionKey,sessions:parseList(result.stdout,true),metadataUnavailable:true}
+    }
     if (result.error) return { success: false, reason: result.error }
     if (result.code === 127) return { success: false, reason: 'no-tmux' }
     if (result.timedOut) return { success: false, reason: 'timeout' }
     if (result.code !== 0) return { success: false, reason: 'error' }
-    return { success: true, sessions: parseTmuxSessions(result.stdout) }
+    return { success: true, ...(agentMetadata === true ? { connectionKey } : {}), sessions: agentMetadata === true
+      ? parseList(result.stdout) : parseTmuxSessions(result.stdout) }
   })
 
   ipcMain.handle(IPC_CHANNELS.SSH_SESSION_KILL, async (_, { connectionId, name }) => {

@@ -1,6 +1,8 @@
 import test from 'node:test'
+import { createRequire } from 'node:module'
 import assert from 'node:assert/strict'
-import { buildSessionRows, filterSessionRows } from '../../renderer/features/sessions/session-rows.js'
+import { buildSessionRows, filterSessionRows, sessionGroup } from '../../renderer/features/sessions/session-rows.js'
+import { needsAttention, PHASE_LABELS } from '../../renderer/features/sessions/agent-state.js'
 import { resumeSessionRow, isNamedTmuxTab } from '../../renderer/features/sessions/session-resume.js'
 import { buildRemoteAttachCommand, buildRemoteInitCommand } from '../ssh/remote-shell-hooks.js'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -24,6 +26,7 @@ test('session list deduplicates live/remote sessions and does not infer an agent
       { name: 'writing', attached: 1, activityAt: 1000, currentCommand: 'opencode' }
     ]]]),
     agentLabels: { codex: 'Codex', opencode: 'OpenCode' },
+    observed: { one: { agentId: 'codex', phase: 'unknown', source: 'tmux', observedAt: 3000, generation: 1 } },
   })
   assert.equal(rows.length, 4)
   assert.equal(rows[0].tabId, 'local')
@@ -210,7 +213,9 @@ test('real tmux permits two attached clients and keeps the existing session inta
     await rm(dir, { recursive: true, force: true })
   })
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'desk', '/bin/sh')
-  const { spawn } = await import('node-pty')
+  // node-pty exposes a CommonJS API; avoid the synthetic ESM namespace,
+  // which can be empty with this package/Node combination inside node:test.
+  const { spawn } = createRequire(import.meta.url)('node-pty')
   const command = buildRemoteAttachCommand({ sessionName: 'desk', socketName: socket })
   for (const target of [1, 2]) {
     const client = spawn('/bin/sh', ['-c', command], { cwd: dir, env, cols: 80, rows: 24 })
@@ -224,4 +229,52 @@ test('real tmux permits two attached clients and keeps the existing session inta
     assert.equal(total, target)
   }
   assert.equal(tmux('list-sessions', '-F', '#{session_name}').trim(), 'desk')
+})
+
+test('done goes to ready group with distinct label; auth waits only high; medium self-report is listed but not attention', () => {
+  const now = 10000
+  const value = overrides => ({
+    agentId: 'codex', source: 'process', identityConfidence: 'high', phase: 'done',
+    phaseSource: 'osc7501', confidence: 'high', phaseObservedAt: 9000, observedAt: 9500,
+    connected: true, since: 9000, stale: false, generation: 1, ...overrides
+  })
+  assert.equal(PHASE_LABELS.done, 'Результат готов')
+  assert.equal(PHASE_LABELS.auth, 'Требуется вход')
+  const rows = buildSessionRows({
+    tabs: [
+      { ...local, tabId: 'done', pid: 101 },
+      { ...local, tabId: 'auth', pid: 102 },
+      { ...local, tabId: 'ssh-medium', pid: 103, ssh: { connectionId: host.id, persistence: 'off' }, remoteCwd: '/srv' }
+    ],
+    active: null, connections: [host], discovered: new Map(), agentLabels: { codex: 'Codex' },
+    observed: {
+      done: value({}),
+      auth: value({ phase: 'auth' }),
+      'ssh-medium': value({ source: 'osc7501', identityConfidence: 'medium', phase: 'auth', confidence: 'medium' })
+    },
+    now
+  })
+  const byId = Object.fromEntries(rows.map(r => [r.tabId, r]))
+  assert.equal(sessionGroup(byId.done), 'ready')
+  assert.equal(byId.done.agent, 'Codex')
+  assert.equal(sessionGroup(byId.auth), 'attention')
+  assert.equal(needsAttention(byId.auth.agentState), true)
+  assert.equal(sessionGroup(byId["ssh-medium"]), 'other')
+  assert.equal(needsAttention(byId["ssh-medium"].agentState), false)
+  assert.equal(byId["ssh-medium"].agent, 'Codex')
+  // Search finds phase, source and self-report marker; medium remains in the general list.
+  assert.equal(filterSessionRows(rows, 'результат готов')[0].tabId, 'done')
+  assert.equal(filterSessionRows(rows, 'osc 7501').length, 3)
+  assert.equal(filterSessionRows(rows, 'со слов cli')[0].tabId, 'ssh-medium')
+  assert.equal(filterSessionRows(rows, 'требуется вход').some(r => r.tabId === 'ssh-medium'), true)
+  assert.equal(filterSessionRows(rows, 'требуется вход').some(r => r.tabId === 'auth'), true)
+})
+
+test('two live clients remain navigable, selected agent alone is not observed',()=>{
+ const rows=buildSessionRows({tabs:[tab,{...tab,tabId:'two',pid:200}],active:tab,connections:[host],discovered:new Map(),
+   agentLabels:{codex:'Codex'}})
+ assert.equal(rows.length,2)
+ assert.equal(rows[0].agent,'')
+ assert.equal(rows[0].selectedAgent,'Codex')
+ assert.equal(rows[1].tabId,'two')
 })

@@ -57,6 +57,8 @@ export class TrackpadGestureService {
     this._addon = null
     this._enabled = false
     this._running = false
+    this._disposed = false
+    this._generation = 0
     this._fingers = 0
     this._lastFocusRestart = 0
     this._stuckTimer = null
@@ -87,6 +89,7 @@ export class TrackpadGestureService {
   }
 
   setEnabled(enabled) {
+    if (this._disposed) return
     this._enabled = !!enabled
     if (!this._enabled) {
       this._stop()
@@ -101,6 +104,8 @@ export class TrackpadGestureService {
   }
 
   dispose() {
+    if (this._disposed) return
+    this._disposed = true
     this._powerMonitor.removeListener('resume', this._onWake)
     this._powerMonitor.removeListener('unlock-screen', this._onUnlock)
     this._app.removeListener('browser-window-focus', this._onFocus)
@@ -121,7 +126,9 @@ export class TrackpadGestureService {
       return false
     }
     this._recognizers.forEach(r => r.reset())
+    const generation = ++this._generation
     this._running = !!this._addon.start((timeSec, contacts) => {
+      if (this._disposed || !this._enabled || !this._running || generation !== this._generation) return
       const frame = contacts.map(([id, x, y]) => ({ id, x, y }))
       this._recognizers.forEach(r => r.update(timeSec * 1000, frame))
       this._reportFingers(frame.length)
@@ -138,6 +145,7 @@ export class TrackpadGestureService {
   }
 
   _stop() {
+    this._generation++
     this._clearStuckTimer()
     this._cancelRetry()
     if (!this._running) return

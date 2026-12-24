@@ -24,6 +24,7 @@ function makeEvent() {
 function setup({
   prepare = async () => true,
   saveState = async () => {},
+  teardownFn = () => {},
   chooseQuitWithoutSaving = () => false,
   crashed = false,
   loading = false,
@@ -129,7 +130,7 @@ function setup({
     dialog,
     log,
     saveState: async (w) => { calls.save++; return saveState(w) },
-    teardown: () => { calls.teardown++ },
+    teardown: () => { calls.teardown++; return teardownFn() },
   })
   if (win) {
     win._allClosed = () => controller.requestQuit()
@@ -513,4 +514,22 @@ test('R02 actual veto after final close event invalidates the granted request',a
  assert.equal(env.win.destroyed,false)
  assert.equal(env.controller.state,'idle')
  assert.equal(env.controller.grantedRequestId,null)
+})
+
+
+test('R09 waits for asynchronous PTY teardown and rejects repeat quit during drain', async () => {
+  const gate = deferred()
+  const env = setup({ teardownFn: () => gate.promise })
+  env.controller.requestBeforeQuit(makeEvent())
+  await flush()
+  assert.equal(env.calls.teardown, 1)
+  assert.equal(env.calls.quit, 0)
+  const during = makeEvent()
+  env.controller.requestBeforeQuit(during)
+  assert.equal(during.prevented, 1)
+  env.controller.requestQuit()
+  gate.resolve()
+  await flush()
+  assert.equal(env.calls.quit, 1)
+  assert.equal(env.calls.teardown, 1)
 })

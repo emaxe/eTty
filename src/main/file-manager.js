@@ -240,9 +240,10 @@ export class FileManager {
     let timer
     try {
       const watcher = watch(dirPath, { persistent: false }, (eventType, filename) => {
+        if (this._watchers.get(dirPath) !== watcher) return
         clearTimeout(timer)
         timer = setTimeout(() => {
-          if (!webContents.isDestroyed()) {
+          if (this._watchers.get(dirPath) === watcher && !webContents.isDestroyed()) {
             webContents.send(IPC_CHANNELS.FS_DIR_CHANGED, { dirPath, eventType, filename })
           }
         }, 500)
@@ -250,11 +251,16 @@ export class FileManager {
 
       watcher.on('error', (err) => {
         console.warn(`[FileManager] Watcher error for ${dirPath}:`, err.message)
-        this.unwatchDir(dirPath)
+        if (this._watchers.get(dirPath) === watcher) this.unwatchDir(dirPath)
       })
 
       watcher.on('close', () => {
+        clearTimeout(timer)
+        // Closing a watcher is asynchronous; the same directory may already
+        // have a new watcher. Only remove this exact instance.
+        if (this._watchers.get(dirPath) !== watcher) return
         this._watchers.delete(dirPath)
+        if (this._rootWatcherPath === dirPath) this._rootWatcherPath = null
       })
 
       this._watchers.set(dirPath, watcher)

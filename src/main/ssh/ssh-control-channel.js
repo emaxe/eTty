@@ -152,8 +152,10 @@ export class SshControlChannel {
     if (IS_WIN) return false
     const deadline = Date.now() + maxWaitMs
     while (Date.now() < deadline) {
-      if (isCancelled?.()) return false
-      if (await this._checkOnce()) {
+      if (this._disposed || isCancelled?.()) return false
+      const alive = await this._checkOnce()
+      if (this._disposed || isCancelled?.()) return false
+      if (alive) {
         this._aliveCache = { value: true, checkedAt: Date.now() }
         return true
       }

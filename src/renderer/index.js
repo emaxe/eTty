@@ -3,6 +3,7 @@
  * Initializes DI Container, EventBus, StateStore, and all UI components.
  * All component communication goes through EventBus; state lives in StateStore.
  */
+import { enqueueBackgroundData } from './core/background-output.js'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
@@ -18,6 +19,8 @@ import './styles/status-bar.css'
 import './styles/palette.css'
 import './styles/settings.css'
 import './styles/sessions.css'
+import { AgentMonitor } from './features/sessions/agent-monitor.js'
+import { nextAttention, PHASE_LABELS, needsAttention } from './features/sessions/agent-state.js'
 import { SessionsDialog } from './features/sessions/sessions-dialog.js'
 import { buildSessionRows } from './features/sessions/session-rows.js'
 import { resumeSessionRow } from './features/sessions/session-resume.js'
@@ -47,6 +50,7 @@ import { TERMINAL_CONFIG } from './core/config/terminal-config.js'
 import { APP_CONFIG } from './core/config/app-config.js'
 import { UI_DIMENSIONS } from './core/config/ui-dimensions.js'
 import { TerminalKeyboardHandler } from './features/terminal/terminal-keyboard-handler.js'
+import { TerminalTextPaste } from './features/terminal/terminal-text-paste.js'
 import { TerminalImagePaste } from './features/terminal/terminal-image-paste.js'
 import { showToast } from './components/toast/toast.js'
 import { RadialMenu } from './features/radial-menu/radial-menu.js'
@@ -71,7 +75,7 @@ import { ScrollbarActivity } from './core/scrollbar-activity.js'
 import { isLightColor } from './core/color-utils.js'
 import { deriveUiTokens, applyTokens } from './core/theme-tokens.js'
 import { resolveThemeName, watchSystemScheme, isSystemDark } from './core/theme-mode.js'
-import { IS_MAC } from './core/platform.js'
+import { IS_MAC, IS_WIN } from './core/platform.js'
 import { ActivityRail } from './features/shell/activity-rail.js'
 import { CommandRegistry } from './core/command-registry.js'
 import { CommandPalette } from './features/command-palette/command-palette.js'
@@ -385,6 +389,9 @@ async function init() {
   container.register('store', () => appStore)
   container.register('bus', () => bus)
   container.register('api', () => api)
+  container.register('agentMonitor', r => new AgentMonitor({api: r('api'), bus: r('bus'), store: r('store'),
+    candidates: () => [...SUPPORTED_AGENTS, ...(config.agents?.custom || [])].map(a => ({id:a.id,bases:[a.id]}))}))
+  const agentMonitor = container.resolve('agentMonitor')
   container.register('paths', (r) => createPathsService({
     localSep: r('api').pathSep,
     getContext: () => r('store').get('fs.context')
@@ -750,6 +757,8 @@ async function init() {
   }
 
   bus.on('tab.switch', ({ tab, prevTab }) => {
+    if (prevTab !== tab) prevTab?._textPaste?.invalidate()
+    agentMonitor.request(tab)
     switchQueue.push({ tab, prevTab })
     if (!switchRunning) runTabSwitchQueue()
   })
@@ -903,11 +912,12 @@ async function init() {
   // вкладка, обновляем её sessionName. Без этого следующий реконнект создал бы НОВУЮ пустую
   // сессию под старым (уже не существующим) именем вместо attach к переименованной.
   bus.on('ssh.session.renamed', ({ connectionId, from, to }) => {
-    const tab = tabBar.tabs.find(t => t.ssh?.connectionId === connectionId && t.ssh.sessionName === from)
-    if (!tab) return
-    tab.ssh.sessionName = to
-    tabBar.setTabTmux(tab, tab.ssh.persistence === 'tmux')
-    tabBar._updateTabLabel(tab)
+    for (const tab of tabBar.tabs.filter(t => t.ssh?.connectionId === connectionId && t.ssh.sessionName === from)) {
+      tab.ssh.sessionName = to
+      agentMonitor.renameRemote(tab, from, to)
+      tabBar.setTabTmux(tab, tab.ssh.persistence === 'tmux')
+      tabBar._updateTabLabel(tab)
+    }
     tabBar.syncStore()
   })
 
@@ -953,6 +963,7 @@ async function init() {
   const detachTabTerminalHandlers = (tab) => {
     try { tab._keyboardHandler?.detach?.() } catch { /* detached */ }
     try { tab._wheelHandler?.detach?.() } catch { /* detached */ }
+    try { tab._textPaste?.detach?.() } catch { /* detached */ }
     try { tab._imagePaste?.detach?.() } catch { /* detached */ }
     try { tab._oscHandler?.detach?.() } catch { /* detached */ }
     try { tab._radialGesture?.detach?.() } catch { /* detached */ }
@@ -1005,10 +1016,12 @@ async function init() {
       if (idx < 0) continue
       const pid = killPty && !tab._ptyKilled ? tab.pid : null
       if (pid != null) {
+        diagnostics.forgetPty(pid)
         tab._ptyKilled = true
         tab.pid = null
         ptyInfo.set(tab, { pid, persistent: !!(tab._sshPersistent && tab.ssh), connectionId: tab.ssh?.connectionId })
       }
+      agentMonitor.remove(tab)
       destroyTerminalTabResources(tab)
       tabBar.removeTab(idx, { switchToSurvivor: false, closeWindowOnEmpty: false })
     }
@@ -1220,6 +1233,8 @@ async function init() {
     store: r('store'),
     api: r('api'),
     confirmDialog: r('confirmDialog'),
+    beginRemoteRefresh: connection => agentMonitor.beginRemoteRefresh(connection),
+    applyRemoteRefresh: (request, connection, sessions) => agentMonitor.applyRemoteRefresh(request, connection, sessions),
     initialMode: config.ssh?.panelMode === 'tmux' ? 'tmux' : 'ssh',
     onModeChange: (mode) => {
       if (!config.ssh) config.ssh = {}
@@ -1767,9 +1782,10 @@ async function init() {
 
   // Глобальные IPC обработчики — маршрутизируют по pid
   api.onPtyData((pid, data) => {
-    diagnostics.recordPtyData(pid, data.length)
     const tab = tabBar.tabs.find(t => t.pid === pid)
     if (!tab) return
+    agentMonitor.data(tab, data)
+    if (diagnostics.isRunning) diagnostics.recordPtyData(pid, data.length)
     tab.lastOutputAt = Date.now()
     if (tab._sshOverlay) {
       // Первый байт от PTY — скрываем прелоадер подключения (виден prompt пароля/yes-no от ssh)
@@ -1779,28 +1795,23 @@ async function init() {
     if (tab._isActive) {
       batchedWrite(tab, data)
     } else {
-      tab._pendingData.push(data)
-      tab._pendingDataSize += data.length
-      if (tab._pendingDataSize > 1024 * 1024) {
-        tab._pendingData.splice(0, tab._pendingData.length - 1)
-        tab._pendingData[0] = '…[truncated]\n'
-        tab._pendingDataSize = tab._pendingData[0].length
-        // OSC-последовательности (133;A и т.п.) из вырезанного куска потеряны — busy этой
-        // вкладки мог зависнуть без честного сигнала о завершении. Даёт право на ручной сброс.
-        tab._oscMaybeLost = true
-      }
+      enqueueBackgroundData(tab, data)
     }
-    // Track xterm.js buffer state for diagnostics
-    try {
+    // Avoid reading xterm state on the hot path while diagnostics are disabled.
+    if (diagnostics.isRunning) try {
       const buffer = tab.term.buffer?.active
       diagnostics.recordXtermState(pid, buffer?.length || 0, buffer?.cursorY || 0, tab._rendererType || 'canvas')
     } catch (e) { /* ignore */ }
   })
 
   api.onPtyExit(({ pid, exitCode }) => {
+    diagnostics.forgetPty(pid)
     const index = tabBar.tabs.findIndex(t => t.pid === pid)
     if (index >= 0) {
       const tab = tabBar.tabs[index]
+      agentMonitor.remove(tab)
+      tab._textPaste?.detach()
+      tab._wheelHandler?.detach()
       if(tab.ssh)drafts.disconnect(tab)
       if (tab._writeRaf) {
         cancelAnimationFrame(tab._writeRaf)
@@ -1950,9 +1961,12 @@ async function init() {
   // рабочий фолбэк, даже когда `markSshHooksAlive` ниже не срабатывает (tmux < 3.3/passthrough
   // недоступен) — тогда `_sshHooksMissing` намеренно остаётся true, чтобы не терять существующий
   // оптимистичный busy-фолбэк.
-  api.onSshSessionState(({ pid, currentPath, pathFromOsc, currentCommand, currentArgs }) => {
+  api.onSshSessionState((info) => {
+    const { pid, currentPath, pathFromOsc, currentCommand, currentArgs } = info
     const tab = tabBar.tabs.find(t => t.pid === pid)
-    if (!tab || !tab.ssh) return
+    if (!tab || !tab.ssh || !agentMonitor.isCurrentRemoteEvent(tab, info)) return
+    const observed = agentMonitor.remote(tab, currentCommand, currentArgs, info)
+    if (info.agentMetadata && !observed) return
 
     const newPath = currentPath || pathFromOsc
     if (newPath) {
@@ -2065,15 +2079,27 @@ async function init() {
     if (tabBar.getActive() === tab) statusBar.setNodeVersion(tab.nodeVersion, null)
   }
 
-  function attachPidHandlers(tab) {
+  function attachPidHandlers(tab, connection = null, connectionKey, ownerOrder) {
+    agentMonitor.attach(tab, connection, connectionKey, ownerOrder)
     // При переподключении освобождаем disposables предыдущего oscHandler (регистрируются
     // на term.parser и не заменяются сами — в отличие от attachCustomKeyEventHandler)
     tab._oscHandler?.detach()
     tab._imagePaste?.detach()
+    tab._textPaste?.detach()
+    tab._keyboardHandler?.detach()
+    tab._wheelHandler?.detach()
 
     const imagePaste = new TerminalImagePaste({ api, getTab: () => tab, notify: showToast })
     imagePaste.attach(tab.term)
     tab._imagePaste = imagePaste
+
+    const textPaste = IS_WIN ? new TerminalTextPaste({
+      getActiveTab: () => tabBar.getActive(),
+      readText: () => navigator.clipboard.readText(),
+      notify: showToast
+    }) : null
+    textPaste?.attach(tab)
+    tab._textPaste = textPaste
 
     const keyboardHandler = new TerminalKeyboardHandler(
       { write: (pid, data) => api.ptyWrite(pid, data) },
@@ -2084,7 +2110,8 @@ async function init() {
         if (!agentId) return defaultMode
         return config.agents?.keyboardModes?.[agentId] || ((agentId === 'qwen' || agentId === 'agento') ? 'ctrl-j' : defaultMode)
       },
-      () => imagePaste.handleCtrlV()
+      () => imagePaste.handleCtrlV(),
+      textPaste ? () => void textPaste.paste() : null
     )
     keyboardHandler.attach(tab.term, tab.pid)
     tab._keyboardHandler = keyboardHandler
@@ -2229,6 +2256,7 @@ async function init() {
   async function connectSshTab(tab, { skipShellIntegration = false, isTmuxRaceRetry = false } = {}) {
     if (!tab.ssh || tab._sshConnecting) return
     tab._sshConnecting = true
+    tab._textPaste?.detach()
     try {
       const connection = sshPanel.getConnection(tab.ssh.connectionId)
       if (!tab._sshOverlay) tab._sshOverlay = new SshTabOverlay(tab.container)
@@ -2309,7 +2337,7 @@ async function init() {
       // сразу включаем оптимистичный busy (Этап 1), не дожидаясь детект-таймаута.
       tab._sshHooksMissing = tab.ssh.resumeOnly || skipShellIntegration || connection.injectShellIntegration === false
       tabBar.syncStore()
-      attachPidHandlers(tab)
+      attachPidHandlers(tab, connection, result.agentConnectionKey, result.agentOwnerOrder)
 
       if (!tab._sshHooksMissing) {
         const connectedPid = result.pid
@@ -2580,6 +2608,7 @@ async function init() {
       // Remove old tabs (in reverse to keep indices stable)
       for (let i = oldCount - 1; i >= 0; i--) {
         const tab = tabBar.tabs[i]
+        agentMonitor.remove(tab)
         tab._sshOverlay?.destroy()
         terminalRenderer.detach(tab)
         if (tab.pid != null) api.ptyKill(tab.pid)
@@ -2751,13 +2780,50 @@ async function init() {
   const showSessions = () => {
     if (!settingsPage.isVisible() && !gitPanel.isVisible() && !hasOpenModal()) bus.emit('sessions.open')
   }
-  const sessionsDialog = new SessionsDialog({
-    api, eventBus: bus, getConnections: () => sshPanel.getConnections(),
-    getRows: discovered => buildSessionRows({
+  const getSessionRows = (discovered = new Map()) => buildSessionRows({
       tabs: tabBar.tabs, active: tabBar.getActive(), connections: sshPanel.getConnections(), discovered,
       agentLabels: Object.fromEntries([...SUPPORTED_AGENTS, ...(config.agents?.custom || [])].map(a => [a.id, a.label || a.id])),
-    }),
+      observed: agentMonitor.snapshot(),
+      gitSummary: (()=>{const tab=tabBar.getActive(); return tab?.pid != null ? gitStatusService.summaryFor(tab.rootPath,tab.ssh?{kind:'ssh',sessionId:tab.pid}:null) : null})(),
+    })
+  const sessionsDialog = new SessionsDialog({
+    api, eventBus: bus, getConnections: () => sshPanel.getConnections(), getRows:getSessionRows,
+    refreshAgents:()=>agentMonitor.refresh(tabBar.tabs), getHistory:()=>agentMonitor.history,
+    beginRemoteRefresh: connection => agentMonitor.beginRemoteRefresh(connection),
+    applyRemoteRefresh: (request, connection, sessions) => agentMonitor.applyRemoteRefresh(request, connection, sessions),
+    clearHistory:()=>agentMonitor.clearHistory(),
   })
+  const offAgentLabels = bus.on('agents.observed', snapshot => {
+    for (const tab of tabBar.tabs) {
+      const value = snapshot[tab.tabId]
+      let label = ''
+      if (value?.agentId && !value.stale) {
+        label = value.agentId + ' · ' + PHASE_LABELS[value.phase]
+        if (value.phaseSource === 'osc7501') label += ' · OSC 7501'
+        if (value.source === 'osc7501' || value.confidence === 'medium') label += ' · со слов CLI'
+      }
+      const badge = tab.element.querySelector('.tab-agent-observation')
+      if (!label) { badge?.remove(); continue }
+      const node = badge || document.createElement('span')
+      node.className = 'tab-agent-observation'
+      node.textContent = 'AI'
+      node.title = label
+      node.setAttribute('aria-label',label)
+      if (!badge) tab.element.insertBefore(node,tab.element.querySelector('.tab-close'))
+    }
+    const count = Object.values(snapshot).filter(needsAttention).length
+    sessionsRailButton.dataset.attention = count ? String(count) : ''
+  })
+  const refreshAgentFocus = () => { agentMonitor.publish();agentMonitor.request(tabBar.getActive()) }
+  window.addEventListener('focus', refreshAgentFocus)
+  const nextWaitingAgent = () => {
+    if (rendererCloseLocked || tabBar.disabled || hasOpenModal()) return
+    const next = nextAttention(getSessionRows(), tabBar.getActive()?.tabId)
+    if (!next) { showToast('Нет подтверждённых ожидающих агентов'); return }
+    const owner = tabBar.tabs.find(t=>t.tabId===next.tabId && t.pid!=null && !t._sshConnecting)
+    if (!owner || !needsAttention(agentMonitor.snapshot()[owner.tabId])) return
+    bus.emit('sessions.resume',next)
+  }
   sessionsRailButton.addEventListener('click', showSessions)
   const unsubscribeSessionResume = bus.on('sessions.resume', row => {
     resumeSessionRow(row, {
@@ -2838,6 +2904,7 @@ async function init() {
 
   registerCommands([
     { id:'view.drafts',group:'Вкладки',title:'Восстановить черновики',keywords:['черновик','восстановление'],run:()=>void draftDialog.open() },
+    { id: 'view.agent-next', group: 'Вкладки', title: 'К следующему ожидающему агенту', keywords: ['AI','агент','внимание'], when: () => !overlayOpen() && !hasOpenModal(), run: nextWaitingAgent },
     { id: 'view.sessions', group: 'Вкладки', title: 'Мои сессии', keywords: ['tmux', 'SSH', 'проекты', 'агенты'], when: () => !overlayOpen(), run: showSessions },
     { id: 'view.toggle-sidebar', group: 'Вид', title: 'Показать/скрыть файлы', keywords: ['дерево', 'боковая панель'], when: () => !overlayOpen(), run: toggleStore('ui.sidebarVisible') },
     { id: 'view.toggle-editor', group: 'Вид', title: 'Показать/скрыть редактор', hotkey: HOTKEYS.toggleEditor, when: () => !overlayOpen(), run: toggleStore('ui.editorVisible') },
@@ -3012,16 +3079,31 @@ async function init() {
   // Кастомный drag тайтлбара — работает даже когда вкладки заполняют всю ширину
   const titlebarEl = document.getElementById('titlebar')
   let dragState = null
+  let dragRequest = null
   let titlebarDidDrag = false
 
   titlebarEl.addEventListener('mousedown', async (e) => {
     if (e.button !== 0) return
+    onMouseUp()
     titlebarDidDrag = false
-    const [winX, winY] = await api.windowGetPosition()
-    dragState = { startScreenX: e.screenX, startScreenY: e.screenY, startWinX: winX, startWinY: winY }
+    const request = {}
+    dragRequest = request
+    const startScreenX = e.screenX
+    const startScreenY = e.screenY
+    try {
+      const [winX, winY] = await api.windowGetPosition()
+      // A delayed IPC reply must not revive an ended or superseded gesture.
+      if (dragRequest !== request) return
+      dragState = { startScreenX, startScreenY, startWinX: winX, startWinY: winY }
+    } catch {
+      if (dragRequest === request) onMouseUp()
+    }
   })
 
   function onMouseMove(e) {
+    // Mouseup can be delivered outside our window; the button mask also
+    // invalidates the pending request when we next receive mouse movement.
+    if (!(e.buttons & 1)) { onMouseUp(); return }
     if (!dragState) return
     const dx = e.screenX - dragState.startScreenX
     const dy = e.screenY - dragState.startScreenY
@@ -3033,10 +3115,14 @@ async function init() {
     }
   }
 
-  function onMouseUp() { dragState = null }
+  function onMouseUp() {
+    dragRequest = null
+    dragState = null
+  }
 
   document.addEventListener('mousemove', onMouseMove)
   document.addEventListener('mouseup', onMouseUp)
+  window.addEventListener('blur', onMouseUp)
 
   // Отменяем click по тайтлбару если был drag, но не блокируем клики по вкладкам и кнопкам tab-bar
   titlebarEl.addEventListener('click', (e) => {
@@ -3150,12 +3236,16 @@ async function init() {
 
   // Cleanup function: disconnect observer, clear timer, remove global listeners, destroy container
   function cleanupRenderer() {
+    for (const tab of tabBar.tabs) tab._textPaste?.detach()
     unwatchSystemScheme()
     activityRail.destroy()
     sessionsRailButton.removeEventListener('click', showSessions)
     unsubscribeSessionResume()
     draftDialog.destroy()
     sessionsDialog.destroy()
+    offAgentLabels()
+    window.removeEventListener('focus',refreshAgentFocus)
+    agentMonitor.destroy()
     commandPalette.destroy()
     clearTimeout(resizeDebounceTimer)
     resizeDebounceTimer = null
@@ -3170,6 +3260,8 @@ async function init() {
     document.removeEventListener('keydown', onShiftKeyDown)
     document.removeEventListener('mousemove', onMouseMove)
     document.removeEventListener('mouseup', onMouseUp)
+    window.removeEventListener('blur', onMouseUp)
+    onMouseUp()
     gitStatusService.destroy()
     projectSearch.destroy()
     addTabMenu.destroy()

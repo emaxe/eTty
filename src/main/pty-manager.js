@@ -4,6 +4,7 @@ import os from 'os'
 import path from 'path'
 import log from 'electron-log'
 import { IPC_CHANNELS } from '../shared/ipc-channels.js'
+import { AgentOscParser, OSC7501_REPLY } from '../shared/agent-osc.js'
 import { SshControlChannel } from './ssh/ssh-control-channel.js'
 import { SshStdioChannel } from './ssh/ssh-stdio-channel.js'
 import { buildChildEnv } from './env-utils.js'
@@ -14,11 +15,8 @@ import { createGitBashLaunch } from './shell-integration/git-bash.js'
 
 const IS_WIN = process.platform === 'win32'
 
-// Хвост вывода SSH-PTY для диагностики: при ненулевом коде выхода renderer видит только код,
-// а текст ошибки (tmux/ssh/remote-shell) терялся — см. onExit ниже.
-const SSH_EXIT_TAIL_BYTES = 2048
-// eslint-disable-next-line no-control-regex
-const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
+// Bound shutdown even if a shell ignores SIGHUP; normally native onExit arrives promptly.
+const PTY_EXIT_DRAIN_MS = 2000
 
 /**
  * Локальный cwd процесса `ssh` ни на что не влияет — но должен существовать: у подключённой
@@ -50,12 +48,18 @@ const PROMPT_MAP = {
  */
 export class PtyManager {
   /** @param {{ shellPathResolver, sshSessionRegistry: import('./ssh/ssh-session-registry.js').SshSessionRegistry }} deps */
-  constructor({ shellPathResolver, sshSessionRegistry }) {
+  constructor({ shellPathResolver, sshSessionRegistry, now = () => globalThis.performance?.now?.() ?? Date.now() }) {
     /** @type {Map<number, {pty, webContents, tabId: string, historyFile: string|null, initialHistSize: number, tmpDir: string|null, isSsh: boolean}>} */
     this.sessions = new Map()
+    this._pendingExits = new Map()
+    this._shutdownDrain = null
+    this._shuttingDown = false
     this._shellPathResolver = shellPathResolver
     this._sshSessionRegistry = sshSessionRegistry
+    this._now = now
   }
+
+  get shuttingDown() { return this._shuttingDown }
 
   /**
    * Определяет оболочку локальной вкладки и вид её истории — до `create()`, чтобы вызывающий
@@ -174,6 +178,12 @@ export class PtyManager {
    * @returns {{pid: number, shellKind: string|null}} — PID процесса и вид локальной оболочки (null для SSH)
    */
   create({ cols, rows, cwd, webContents, tabId, historyFile, initialHistSize, promptStyle, sshLaunch, ssh, shellInfo }) {
+    if (this._shuttingDown) {
+      // Ownership transfers at create(), even for a rejected prepared launch.
+      this._rmDirSafe(sshLaunch?.tmpDir, 'tmpDir on shutdown')
+      this._rmDirSafe(sshLaunch?.control?.dir, 'controlDir on shutdown')
+      throw new Error('shutdown-in-progress')
+    }
     const isWin = IS_WIN
     const isSsh = !!sshLaunch
 
@@ -216,13 +226,24 @@ export class PtyManager {
       env = buildChildEnv(process.env, overrides)
     }
 
-    const ptyProcess = spawn(spawnFile, spawnArgs, {
-      name: 'xterm-256color',
-      cols: cols || 80,
-      rows: rows || 24,
-      cwd: isSsh ? resolveSshSpawnCwd(cwd) : cwd,
-      env
-    })
+    let ptyProcess
+    try {
+      ptyProcess = spawn(spawnFile, spawnArgs, {
+        name: 'xterm-256color',
+        cols: cols || 80,
+        rows: rows || 24,
+        cwd: isSsh ? resolveSshSpawnCwd(cwd) : cwd,
+        env
+      })
+    } catch (error) {
+      // No channel/PTY owns these per-launch resources yet.
+      this._rmDirSafe(tmpDir, 'tmpDir on spawn failure')
+      if (isSsh) this._rmDirSafe(sshLaunch.control?.dir, 'controlDir on spawn failure')
+      throw error
+    }
+    let resolveExit
+    const exited = new Promise(resolve => { resolveExit = resolve })
+    this._pendingExits.set(ptyProcess, exited)
 
     if (isSsh && (sshLaunch.control || sshLaunch.stdio)) {
       const channel = sshLaunch.control
@@ -241,7 +262,7 @@ export class PtyManager {
       this._sshSessionRegistry.register(ptyProcess.pid, channel, ssh?.connectionId ?? null)
     }
 
-    this.sessions.set(ptyProcess.pid, {
+    const session = {
       pty: ptyProcess,
       webContents,
       tabId,
@@ -249,27 +270,53 @@ export class PtyManager {
       historyKind: isSsh ? null : historyKind,
       initialHistSize: initialHistSize || 0,
       tmpDir,
-      isSsh
-    })
+      isSsh,
+      alive: true,
+      probeParser: null
+    }
+    this.sessions.set(ptyProcess.pid, session)
+    const ownsPid = () => this.sessions.get(ptyProcess.pid) === session
+    const allowOsc7501 = !isSsh || ssh?.persistence === 'off'
+    const replyTimes = []
+    const replyOsc7501 = () => {
+      if (!allowOsc7501 || !session.alive || sessionEnded || this._shuttingDown || !ownsPid()) return
+      if (!webContents || (typeof webContents.isDestroyed === 'function' && webContents.isDestroyed())) return
+      const now = this._now()
+      while (replyTimes.length && now - replyTimes[0] >= 1000) replyTimes.shift()
+      if (replyTimes.length >= 4) return
+      replyTimes.push(now)
+      try {
+        session.pty.write(OSC7501_REPLY)
+      } catch {
+        // A reply failure must never interrupt the original PTY data path.
+      }
+    }
+    let sessionEnded = false
+    if (allowOsc7501) {
+      session.probeParser = new AgentOscParser({
+        probeOnly: true,
+        onOsc: frame => { if (frame.type === 'probe') replyOsc7501() }
+      })
+    }
 
     // Batch PTY output: accumulate chunks and flush every ~8 ms.
     // This prevents IPC flooding when TUI apps (Copilot CLI, etc.)
     // redraw the screen at high frequency.
     let dataChunks = []
     let flushTimer = null
-    let sshTail = ''
     const startedAt = Date.now()
 
     const flushData = () => {
-      if (dataChunks.length > 0 && !webContents.isDestroyed()) {
+      if (dataChunks.length > 0 && ownsPid() && !webContents.isDestroyed()) {
         webContents.send(IPC_CHANNELS.PTY_DATA, { pid: ptyProcess.pid, data: dataChunks.join('') })
-        dataChunks = []
       }
+      dataChunks = []
       flushTimer = null
     }
 
     ptyProcess.onData((data) => {
-      if (isSsh) sshTail = (sshTail + data).slice(-SSH_EXIT_TAIL_BYTES)
+      if (!ownsPid()) return
+      session.probeParser?.feed(data)
       dataChunks.push(data)
       if (!flushTimer) {
         flushTimer = setTimeout(flushData, 8)
@@ -277,29 +324,27 @@ export class PtyManager {
     })
 
     ptyProcess.onExit(({ exitCode, signal }) => {
-      if (flushTimer) {
-        clearTimeout(flushTimer)
-        flushData()
+      sessionEnded = true
+      session.alive = false
+      try {
+        if (flushTimer) { clearTimeout(flushTimer); flushData() }
+        // kill() can have released this exact session before native onExit arrives.
+        // Never dispatch an old event against a different PTY which reused the PID.
+        if (!ownsPid()) return
+        if (isSsh && exitCode !== 0) {
+          log.warn('[PtyManager] ssh session exited', {
+            pid: ptyProcess.pid, exitCode, signal, lifetimeMs: Date.now() - startedAt,
+            sessionName: ssh?.sessionName ?? null, persistence: ssh?.persistence ?? null
+          })
+        }
+        if (!webContents.isDestroyed()) {
+          webContents.send(IPC_CHANNELS.PTY_EXIT, { pid: ptyProcess.pid, exitCode, signal })
+        }
+      } finally {
+        this._releaseSession(ptyProcess.pid, session)
+        this._pendingExits.delete(ptyProcess)
+        resolveExit()
       }
-      if (isSsh && exitCode !== 0) {
-        log.warn('[PtyManager] ssh session exited', {
-          pid: ptyProcess.pid,
-          exitCode,
-          signal,
-          lifetimeMs: Date.now() - startedAt,
-          sessionName: ssh?.sessionName ?? null,
-          persistence: ssh?.persistence ?? null,
-          tail: sshTail.replace(ANSI_CSI_RE, '')
-        })
-      }
-      if (!webContents.isDestroyed()) {
-        webContents.send(IPC_CHANNELS.PTY_EXIT, { pid: ptyProcess.pid, exitCode, signal })
-      }
-      this.sessions.delete(ptyProcess.pid)
-      // ControlMaster-канал (если был) сам чистит свой controlDir при dispose()
-      this._sshSessionRegistry.dispose(ptyProcess.pid)
-      // ZDOTDIR (локальные сессии) / SSH_ASKPASS (SSH)
-      this._rmDirSafe(tmpDir, 'tmpDir on exit')
     })
 
     return { pid: ptyProcess.pid, shellKind }
@@ -326,39 +371,47 @@ export class PtyManager {
     this.sessions.get(pid)?.pty.resize(cols, rows)
   }
 
+  _releaseSession(pid, session) {
+    if (this.sessions.get(pid) !== session) return
+    session.alive = false
+    session.probeParser?.reset()
+    session.probeParser = null
+    this.sessions.delete(pid)
+    this._sshSessionRegistry.dispose(pid)
+    this._rmDirSafe(session.tmpDir, 'tmpDir on release')
+  }
+
   kill(pid) {
     const session = this.sessions.get(pid)
-    if (session) {
-      session.pty.kill()
-      this.sessions.delete(pid)
-      this._sshSessionRegistry.dispose(pid)
-      this._rmDirSafe(session.tmpDir, 'tmpDir')
-    }
+    if (!session) return
+    // Keep native exit acknowledgment separately from logical session ownership.
+    try { session.pty.kill() } finally { this._releaseSession(pid, session) }
   }
 
   killAll() {
-    const dirs = []
-    for (const [pid, session] of this.sessions) {
-      if (session.tmpDir) dirs.push(session.tmpDir)
-      this._sshSessionRegistry.dispose(pid)
-      session.pty.kill()
-    }
-    this.sessions.clear()
-    for (const dir of dirs) {
-      this._rmDirSafe(dir, 'dir on killAll')
-    }
+    if (this._shutdownDrain) return this._shutdownDrain
+    // This is called only once closure is irreversible. Close the creation gate
+    // synchronously, before killing anything or taking the native-exit snapshot.
+    this._shuttingDown = true
+    this._shutdownDrain = this._drainNativeExits()
+    return this._shutdownDrain
   }
 
-  getDiagnostics() {
-    const result = {}
-    for (const [pid, session] of this.sessions) {
-      result[pid] = {
-        tabId: session.tabId,
-        historyFile: session.historyFile,
-        rows: session.pty.rows,
-        cols: session.pty.cols,
-      }
+  async _drainNativeExits() {
+    for (const pid of this.sessions.keys()) {
+      try { this.kill(pid) } catch (error) { log.warn('pty-manager: kill during shutdown failed', error.message) }
     }
-    return result
+    // Native Unix node-pty's exit notification uses a N-API ThreadSafeFunction.
+    // Quitting Electron immediately after kill races environment cleanup.
+    const pending = [...this._pendingExits.values()]
+    if (!pending.length) return
+    let timer
+    try {
+      const drained = await Promise.race([
+        Promise.all(pending).then(() => true),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), PTY_EXIT_DRAIN_MS) })
+      ])
+      if (!drained) log.warn('pty-manager: native exit drain timed out', this._pendingExits.size)
+    } finally { clearTimeout(timer) }
   }
 }
