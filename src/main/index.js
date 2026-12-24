@@ -177,7 +177,9 @@ app.on('will-quit',e=>{
     clearInterval(diagnosticsInterval)
     diagnosticsInterval = null
   }
-  if(closeDrafts){e.preventDefault();const pending=closeDrafts;closeDrafts=null;pending.finally(()=>app.quit())}
+  // Re-quit on a later macrotask: calling app.quit() from a microtask while Electron
+  // is still completing the cancelled will-quit transition is ignored on Windows.
+  if(closeDrafts){e.preventDefault();const pending=closeDrafts;closeDrafts=null;pending.finally(()=>setTimeout(()=>app.quit(),0))}
 })
 
 app.on('before-quit', (e) => {

@@ -104,7 +104,10 @@ app.once('browser-window-created', (_, window) => {
         const height = Math.min(area.height - 24, initial.bounds.height + 90)
         assert.ok(width >= 400 && height >= 300, 'Insufficient desktop work area')
         win.setSize(width, height)
-        await stable(() => geometry(win), g => !g.maximized && Math.abs(g.bounds.width - width) <= 1 && Math.abs(g.bounds.height - height) <= 1, 'changed normal size')
+        // At fractional DPI Windows/Electron rounds a requested DIP size by up to
+        // 1 DIP per side plus frame quantization (observed up to 2 DIP at 125%).
+        const sizeRounding = display.scaleFactor % 1 ? 2 : 1
+        await stable(() => geometry(win), g => !g.maximized && Math.abs(g.bounds.width - width) <= sizeRounding && Math.abs(g.bounds.height - height) <= sizeRounding, 'changed normal size')
         if (mode === 'maximized') {
           win.maximize()
           await stable(() => geometry(win), g => g.maximized, 'maximized')

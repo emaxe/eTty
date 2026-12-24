@@ -3091,10 +3091,17 @@ async function init() {
     const startScreenX = e.screenX
     const startScreenY = e.screenY
     try {
-      const [winX, winY] = await api.windowGetPosition()
+      const bounds = await api.windowGetBounds()
       // A delayed IPC reply must not revive an ended or superseded gesture.
       if (dragRequest !== request) return
-      dragState = { startScreenX, startScreenY, startWinX: winX, startWinY: winY }
+      dragState = {
+        startScreenX,
+        startScreenY,
+        startWinX: bounds.x,
+        startWinY: bounds.y,
+        winWidth: bounds.width,
+        winHeight: bounds.height
+      }
     } catch {
       if (dragRequest === request) onMouseUp()
     }
@@ -3111,7 +3118,7 @@ async function init() {
       titlebarDidDrag = true
     }
     if (titlebarDidDrag) {
-      api.windowMove(dragState.startWinX + dx, dragState.startWinY + dy)
+      api.windowMove(dragState.startWinX + dx, dragState.startWinY + dy, dragState.winWidth, dragState.winHeight)
     }
   }
 

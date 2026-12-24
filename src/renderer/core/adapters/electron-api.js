@@ -44,7 +44,8 @@ export class ElectronApiAdapter {
 
   // — Window —
   windowGetPosition() { return this._api.windowGetPosition() }
-  windowMove(x, y) { this._api.windowMove(x, y) }
+  windowGetBounds() { return this._api.windowGetBounds() }
+  windowMove(x, y, width, height) { this._api.windowMove(x, y, width, height) }
   windowMinimize() { this._api.windowMinimize() }
   windowMaximize() { this._api.windowMaximize() }
   windowClose() { this._api.windowClose() }

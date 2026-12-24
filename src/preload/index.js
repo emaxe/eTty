@@ -49,7 +49,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onTrackpadTouch: (cb) => onIPC(IPC_CHANNELS.TRACKPAD_TOUCH, (_, data) => cb(data)),
   onTrackpadGesture: (cb) => onIPC(IPC_CHANNELS.TRACKPAD_GESTURE, (_, data) => cb(data)),
   windowGetPosition: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_GET_POSITION),
-  windowMove: (x, y) => ipcRenderer.send(IPC_CHANNELS.WINDOW_MOVE, { x, y }),
+  windowGetBounds: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_GET_BOUNDS),
+  windowMove: (x, y, width, height) => ipcRenderer.send(IPC_CHANNELS.WINDOW_MOVE, {
+    x, y, ...(Number.isSafeInteger(width) && Number.isSafeInteger(height) ? { width, height } : {})
+  }),
   onFullscreenChange: (cb) => onIPC(IPC_CHANNELS.WINDOW_FULLSCREEN_CHANGE, (_, isFullscreen) => cb(isFullscreen)),
   tabsHasSavedState: () => ipcRenderer.invoke(IPC_CHANNELS.TABS_HAS_SAVED_STATE),
   tabsLoadSavedState: () => ipcRenderer.invoke(IPC_CHANNELS.TABS_LOAD_SAVED_STATE),

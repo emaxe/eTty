@@ -53,6 +53,7 @@ export const IPC_CHANNELS = Object.freeze({
 
   // Window
   WINDOW_GET_POSITION: 'window:get-position',
+  WINDOW_GET_BOUNDS: 'window:get-bounds',
   WINDOW_MOVE: 'window:move',
   WINDOW_FULLSCREEN_CHANGE: 'window:fullscreen-change',
   WINDOW_MINIMIZE: 'window:minimize',

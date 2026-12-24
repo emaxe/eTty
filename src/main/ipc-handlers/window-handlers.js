@@ -1,5 +1,6 @@
 import { BrowserWindow } from 'electron'
 import { IPC_CHANNELS } from '../../shared/ipc-channels.js'
+import { moveWindow } from '../window-move.js'
 
 /**
  * Register window IPC handlers.
@@ -11,9 +12,14 @@ export function registerWindowHandlers(ipcMain) {
     return win.getPosition()
   })
 
-  ipcMain.on(IPC_CHANNELS.WINDOW_MOVE, (event, { x, y }) => {
+  ipcMain.handle(IPC_CHANNELS.WINDOW_GET_BOUNDS, (event) => {
     const win = BrowserWindow.fromWebContents(event.sender)
-    win.setPosition(Math.round(x), Math.round(y))
+    return win.getBounds()
+  })
+
+  ipcMain.on(IPC_CHANNELS.WINDOW_MOVE, (event, position) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    moveWindow(win, position)
   })
 
   ipcMain.on(IPC_CHANNELS.WINDOW_MINIMIZE, (event) => {

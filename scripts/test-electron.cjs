@@ -152,11 +152,11 @@ app.once('browser-window-created', (_, win) => {
   win.webContents.once('did-finish-load', async () => {
     const wc = win.webContents
     const evaluate = expression => wc.executeJavaScript(expression)
-    async function until(expression, description, timeout = 10_000) {
+    async function until(expression, description, timeout = 10_000, interval = 40) {
       const deadline = Date.now() + timeout
       while (Date.now() < deadline) {
         if (await evaluate(expression)) return
-        await pause(40)
+        await pause(interval)
       }
       throw new Error('Timed out: ' + description)
     }
@@ -596,7 +596,9 @@ app.once('browser-window-created', (_, win) => {
           const closed=new Promise(resolve=>win.once('closed',resolve));win.close();await closed;clearTimeout(guard)
         }else if(phase==='draft-warning'){
           await until(q('.draft-notice')+'?.textContent.includes("Истекает срок 201")','201 late retention warnings visible')
-          await until('(async()=>{const r=await window.electronAPI.draftList();return r.ok&&r.items.length===201&&r.items.every(item=>item.warningShownAt>0)})()','all 201 warnings acknowledged',100_000)
+          // Slow poll: draftList serializes 201 decryptions behind 201 warning
+          // writes; hammering it every 40ms starves the queue on Windows.
+          await until('(async()=>{const r=await window.electronAPI.draftList();return r.ok&&r.items.length===201&&r.items.every(item=>item.warningShownAt>0)})()','all 201 warnings acknowledged',100_000,1000)
           await button('.draft-notice','Посмотреть');await click('.draft-row button')
           await until(q('.draft-preview')+'?.value==="warning sample"','missing file draft preview')
           await button(dialogSelector,'Сравнить / восстановить')
@@ -606,7 +608,7 @@ app.once('browser-window-created', (_, win) => {
           await evaluate('document.querySelectorAll(".draft-row input[type=checkbox]").forEach(el=>el.click())')
           await button(dialogSelector, 'Удалить выбранные')
           await button(dialogSelector, 'Удалить')
-          await until('(async()=>{const r=await window.electronAPI.draftList();return r.ok&&r.items.length===0})()','explicit deletion of all 201 copies',30_000)
+          await until('(async()=>{const r=await window.electronAPI.draftList();return r.ok&&r.items.length===0})()','explicit deletion of all 201 copies',30_000,1000)
           await button(dialogSelector,'Позже')
           const closed=new Promise(resolve=>win.once('closed',resolve));win.close();await closed;clearTimeout(guard)
         }else if(phase==='draft-discard'){

@@ -65,7 +65,49 @@ export class WindowState {
   attach(win, initial) {
     let last = { ...initial }
     let pending = null
-    let waitingForShow = initial.maximized
+    const settleSize = () => {
+      if (!isDimension(initial.width) || !isDimension(initial.height)) return
+      if (typeof win.getNormalBounds !== 'function' || typeof win.setSize !== 'function') return
+      try {
+        // On Windows at fractional DPI the BrowserWindow constructor adds the
+        // non-client frame to the requested DIP size (e.g. +2..3 DIP), so passing
+        // saved bounds back verbatim makes the window grow on every restart.
+        // Measure the actual difference and pick a nearby request whose resulting
+        // bounds match the saved size as closely as Electron's rounding allows.
+        const created = win.getNormalBounds()
+        const dx = created.width - initial.width
+        const dy = created.height - initial.height
+        if (dx === 0 && dy === 0) return
+        const baseWidth = initial.width - dx
+        const baseHeight = initial.height - dy
+        let best = null
+        for (let dw = -1; dw <= 1; dw++) {
+          for (let dh = -1; dh <= 1; dh++) {
+            const width = Math.max(1, baseWidth + dw)
+            const height = Math.max(1, baseHeight + dh)
+            win.setSize(width, height)
+            const bounds = win.getNormalBounds()
+            const maxError = Math.max(Math.abs(bounds.width - initial.width), Math.abs(bounds.height - initial.height))
+            const totalError = Math.abs(bounds.width - initial.width) + Math.abs(bounds.height - initial.height)
+            const score = maxError * 100 + totalError * 10 + Math.abs(dw) * 2 + Math.abs(dh)
+            if (!best || score < best.score) best = { width, height, score }
+            if (maxError === 0) break
+          }
+        }
+        if (best) win.setSize(best.width, best.height)
+      } catch (err) {
+        this._log?.warn?.('window-state: failed to settle size', err.message)
+      }
+    }
+    settleSize()
+    const createdBounds = (() => {
+      try { return win.getNormalBounds() } catch { return null }
+    })()
+    if (createdBounds && isDimension(createdBounds.width) && isDimension(createdBounds.height)) {
+      last.width = createdBounds.width
+      last.height = createdBounds.height
+    }
+    let waitingForShow = initial.maximized || (typeof win.isVisible === 'function' && !win.isVisible())
     let disposed = false
     const content = win.webContents
     const capture = (mode = null, queryMode = false) => {
@@ -92,13 +134,17 @@ export class WindowState {
       if (!waitingForShow || disposed || win.isDestroyed()) return
       waitingForShow = false
       try {
-        // Electron maximize() itself shows a hidden Windows window. Calling
-        // show() while a native maximize is pending can display normal bounds.
-        win.maximize()
+        if (initial.maximized) {
+          // Electron maximize() itself shows a hidden Windows window. Calling
+          // show() while a native maximize is pending can display normal bounds.
+          win.maximize()
+        } else {
+          win.show()
+        }
       } catch (err) {
-        this._log?.warn?.('window-state: failed to maximize', err.message)
+        this._log?.warn?.('window-state: failed to reveal', err.message)
         win.show()
-        onRestore()
+        if (initial.maximized) onRestore()
       }
     }
     const onLoadFailure = (_event, _code, _description, _url, isMainFrame) => {

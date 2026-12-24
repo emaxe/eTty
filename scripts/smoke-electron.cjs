@@ -134,17 +134,18 @@ app.once('browser-window-created', (_, win) => {
       assert.equal(sessionCheck, true)
       console.log('[eTty smoke] sessions list, filter and local resume OK')
       // R10: exercise the real renderer handlers with deliberately delayed
-      // position replies. Intercept moves in this disposable Electron only.
-      const getPositionChannel = 'window:get-position'
+      // bounds replies. Intercept moves in this disposable Electron only.
+      const getBoundsChannel = 'window:get-bounds'
       const moveChannel = 'window:move'
       const originalMoveListeners = ipcMain.listeners(moveChannel)
       win.setIgnoreMouseEvents(true)
       const pendingPositions = []
       const moves = []
-      ipcMain.removeHandler(getPositionChannel)
-      ipcMain.handle(getPositionChannel, () => new Promise(resolve => pendingPositions.push(resolve)))
+      ipcMain.removeHandler(getBoundsChannel)
+      ipcMain.handle(getBoundsChannel, () => new Promise(resolve => pendingPositions.push(resolve)))
       ipcMain.removeAllListeners(moveChannel)
       ipcMain.on(moveChannel, (_, position) => moves.push(position))
+      const boundsReply = (x, y) => ({ x, y, width: 900, height: 600 })
       const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
       const waitFor = async (condition, label) => {
         for (let n = 0; n < 100; n++) {
@@ -166,7 +167,7 @@ app.once('browser-window-created', (_, win) => {
       try {
         const late = await start(100, 100)
         await mouse('mouseup', 100, 100, 0)
-        late([50, 60])
+        late(boundsReply(50, 60))
         await delay(80)
         await mouse('mousemove', 130, 120, 0)
         await delay(80)
@@ -175,16 +176,16 @@ app.once('browser-window-created', (_, win) => {
         const old = await start(100, 100)
         await mouse('mouseup', 100, 100, 0)
         const current = await start(200, 300, 'document.getElementById("tab-bar")')
-        current([500, 600])
+        current(boundsReply(500, 600))
         await delay(80)
-        old([1, 2])
+        old(boundsReply(1, 2))
         await delay(80)
         await mouse('mousemove', 220, 330, 1)
         await waitFor(() => moves.length === 1, 'valid latest gesture moves once')
-        assert.deepEqual(moves[0], { x: 520, y: 630 })
+        assert.deepEqual(moves[0], { x: 520, y: 630, width: 900, height: 600 })
         await mouse('mousemove', 225, 335, 1)
         await waitFor(() => moves.length === 2, 'repeated move')
-        assert.deepEqual(moves[1], { x: 525, y: 635 })
+        assert.deepEqual(moves[1], { x: 525, y: 635, width: 900, height: 600 })
         await mouse('mouseup', 225, 335, 0)
         await mouse('mousemove', 250, 350, 0)
         await delay(80)
@@ -192,7 +193,7 @@ app.once('browser-window-created', (_, win) => {
 
         const blurred = await start(100, 100)
         await win.webContents.executeJavaScript('window.dispatchEvent(new Event("blur"))')
-        blurred([100, 100])
+        blurred(boundsReply(100, 100))
         await delay(80)
         await mouse('mousemove', 120, 120, 1)
         await delay(80)
@@ -200,11 +201,34 @@ app.once('browser-window-created', (_, win) => {
         await mouse('mouseup', 120, 120, 0)
         console.log('[eTty smoke] R10 titlebar late release, old reply, blur and repeated moves OK')
       } finally {
-        ipcMain.removeHandler(getPositionChannel)
-        ipcMain.handle(getPositionChannel, () => win.getPosition())
+        ipcMain.removeHandler(getBoundsChannel)
+        ipcMain.handle(getBoundsChannel, () => win.getBounds())
         ipcMain.removeAllListeners(moveChannel)
         originalMoveListeners.forEach(listener => ipcMain.on(moveChannel, listener))
         win.setIgnoreMouseEvents(false)
+      }
+      {
+        // R10.5: real moves through the actual IPC handler must not change size
+        // (Electron on Windows at fractional DPI inflates windows on setPosition).
+        const startBounds = win.getBounds()
+        const stepX = startBounds.x > 20 ? -12 : 12
+        const stepY = startBounds.y > 20 ? -8 : 8
+        const targets = []
+        for (let i = 0; i < 10; i++) {
+          targets.push(i % 2 === 0
+            ? { x: startBounds.x + stepX, y: startBounds.y + stepY }
+            : { x: startBounds.x, y: startBounds.y })
+        }
+        for (const target of targets) {
+          await win.webContents.executeJavaScript(
+            'window.electronAPI.windowMove(' + target.x + ',' + target.y + ',' + startBounds.width + ',' + startBounds.height + ')')
+          await delay(25)
+        }
+        await delay(100)
+        const endBounds = win.getBounds()
+        assert.equal(endBounds.width, startBounds.width, 'R10: real window move must keep width')
+        assert.equal(endBounds.height, startBounds.height, 'R10: real window move must keep height')
+        console.log('[eTty smoke] R10 real window move preserves size OK')
       }
       if (process.platform !== 'win32') {
         const utf8Check = await win.webContents.executeJavaScript(`(async () => {

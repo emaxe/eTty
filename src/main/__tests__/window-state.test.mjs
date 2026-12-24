@@ -220,6 +220,48 @@ test('resize during minimize transition must not erase last explicit maximize', 
   assert.deepEqual(read(file), state(1240, 750, true))
 })
 
+test('fractional DPI: settled window does not grow across repeated restarts', t => {
+  class FractionalWindow extends FakeWindow {
+    constructor(options) {
+      super(options)
+      // Constructor adds non-client frame to requested DIP size; setSize rounds
+      // even-sized requests by +2 like Windows at 125%.
+      this.normal = { x: 0, y: 0, width: options.width + 2, height: options.height + 2 }
+    }
+    setSize(width, height) {
+      const even = n => (n % 2 ? n + 1 : n)
+      this.normal = { x: 0, y: 0, width: even(width + 2), height: even(height + 2) }
+      this.emit('resize')
+    }
+  }
+  const { file, store } = fixture(t)
+  writeWindowState(file, state(1120, 720))
+  for (let i = 0; i < 5; i++) {
+    const loaded = store.load()
+    const win = new FractionalWindow(loaded.options)
+    store.attach(win, loaded.state)
+    assert.deepEqual(win.getNormalBounds(), { x: 0, y: 0, width: 1120, height: 720 })
+    win.close()
+    assert.deepEqual(read(file), state(1120, 720))
+  }
+  // An unreachable quantized size settles within 1 DIP and stays stable.
+  writeWindowState(file, state(1121, 721))
+  const first = store.load()
+  const win = new FractionalWindow(first.options)
+  store.attach(win, first.state)
+  const settled = win.getNormalBounds()
+  assert.ok(Math.abs(settled.width - 1121) <= 1 && Math.abs(settled.height - 721) <= 1)
+  win.close()
+  const saved = read(file)
+  for (let i = 0; i < 4; i++) {
+    const loaded = store.load()
+    const next = new FractionalWindow(loaded.options)
+    store.attach(next, loaded.state)
+    next.close()
+    assert.deepEqual(read(file), saved)
+  }
+})
+
 test('late veto followed by forced destruction must not commit canceled close', t => {
   const { store, file } = fixture(t)
   writeWindowState(file, state())

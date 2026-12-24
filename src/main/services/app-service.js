@@ -61,6 +61,9 @@ export class AppService {
     const mainWindow = new BrowserWindow({
       ...WINDOW_DEFAULTS,
       ...loaded?.options,
+      // On Windows the window is hidden until window-state settles its bounds
+      // and the renderer is ready, so the first frame has the restored size.
+      ...(windowState ? { show: false } : {}),
       frame: false,
       // Фон до первой отрисовки: по системной схеме, чтобы не было белой вспышки на тёмной теме
       backgroundColor: nativeTheme.shouldUseDarkColors ? '#161616' : '#ffffff',

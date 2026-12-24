@@ -67,7 +67,13 @@ try {
     if(result.error)throw result.error
     const records=join(draftProfile,'eTty','drafts','records')
     if(['draft-capture','draft-recover'].includes(phase)){
-      assert.equal(result.signal,'SIGKILL','expected own process crash')
+      if (process.platform === 'win32') {
+        // Node on Windows emulates SIGKILL via TerminateProcess: status 1, no signal.
+        assert.notEqual(result.status, 0, 'expected own process crash')
+        assert.equal(result.signal, null, 'expected own process crash')
+      } else {
+        assert.equal(result.signal,'SIGKILL','expected own process crash')
+      }
       assert.ok(existsSync(join(draftProfile,phase+'.checkpoint')),'crash occurred before confirmation')
       assert.equal(readdirSync(records).filter(f=>f.endsWith('.draft')).length,1)
       assert.equal(readFileSync(draftFile,'utf8'),'draft original')
@@ -99,17 +105,21 @@ try {
   if(agentResult.error)throw agentResult.error
   assert.equal(agentResult.status,0);assert.equal(agentResult.signal,null)
   }
-  // R03.6: OSC 7501 synthetic fixtures in a fresh disposable profile.
-  const oscProfile = join(sandbox, 'osc-profile')
-  mkdirSync(oscProfile)
-  console.log('[eTty E2E] Launch: osc7501')
-  const oscEnv={...process.env,ETTY_E2E_ROOT:root,ETTY_E2E_PROFILE:oscProfile,ETTY_E2E_PHASE:'osc7501',ETTY_E2E_NODE:process.execPath,
-    HOME:home,USERPROFILE:home,ZDOTDIR:home,TMPDIR:temp,TEMP:temp,TMP:temp,
-    XDG_CONFIG_HOME:join(oscProfile,'config'),XDG_CACHE_HOME:join(oscProfile,'cache'),XDG_DATA_HOME:join(oscProfile,'data')}
-  delete oscEnv.ELECTRON_RUN_AS_NODE;delete oscEnv.ELECTRON_RENDERER_URL
-  const oscResult=spawnSync(require('electron'),[join(root,'scripts','test-electron.cjs')],{cwd:root,env:oscEnv,stdio:'inherit',timeout:120000,killSignal:'SIGKILL',shell:false})
-  if(oscResult.error)throw oscResult.error
-  assert.equal(oscResult.status,0);assert.equal(oscResult.signal,null)
+  // R03.6: OSC 7501 synthetic fixtures in a fresh disposable profile (POSIX-only PTY fixture).
+  if (process.platform === 'win32') {
+    console.log('[eTty E2E] SKIP: R03.6 synthetic PTY scenario requires POSIX')
+  } else {
+    const oscProfile = join(sandbox, 'osc-profile')
+    mkdirSync(oscProfile)
+    console.log('[eTty E2E] Launch: osc7501')
+    const oscEnv={...process.env,ETTY_E2E_ROOT:root,ETTY_E2E_PROFILE:oscProfile,ETTY_E2E_PHASE:'osc7501',ETTY_E2E_NODE:process.execPath,
+      HOME:home,USERPROFILE:home,ZDOTDIR:home,TMPDIR:temp,TEMP:temp,TMP:temp,
+      XDG_CONFIG_HOME:join(oscProfile,'config'),XDG_CACHE_HOME:join(oscProfile,'cache'),XDG_DATA_HOME:join(oscProfile,'data')}
+    delete oscEnv.ELECTRON_RUN_AS_NODE;delete oscEnv.ELECTRON_RENDERER_URL
+    const oscResult=spawnSync(require('electron'),[join(root,'scripts','test-electron.cjs')],{cwd:root,env:oscEnv,stdio:'inherit',timeout:120000,killSignal:'SIGKILL',shell:false})
+    if(oscResult.error)throw oscResult.error
+    assert.equal(oscResult.status,0);assert.equal(oscResult.signal,null)
+  }
   console.log('[eTty E2E] All scenarios passed')
 } catch (error) {
   console.error('[eTty E2E]', error)
